@@ -7,9 +7,9 @@
 // =============================================================================
 'use strict';
 
-const CFG = Object.assign({ BACKEND_URL: '', STUDY_KEY: '', RESEARCHER_PIN: '', SYNC_RETRY_MS: 60000 }, window.STUDY_CONFIG || {});
+const CFG = Object.assign({ BACKEND_URL: '', STUDY_KEY: '', RESEARCHER_PIN: '', SYNC_RETRY_MS: 60000, USDA_API_KEY: '' }, window.STUDY_CONFIG || {});
 function cloudEnabled() { return !!CFG.BACKEND_URL; }
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.7.0';
 
 const NUT_KEYS = ['cal', 'pro', 'carb', 'fat', 'calc', 'sod', 'fiber', 'sugar', 'satfat', 'iron', 'chol'];
 const CORE_KEYS = ['cal', 'pro', 'carb', 'fat', 'calc', 'sod'];
@@ -138,15 +138,20 @@ let appState = {
     userPickedDate: false,
     meals: [],
     savedCustomProducts: [],
+    usdaRecent: [],          // USDA foods used recently (details cached so they add instantly)
     rtSummaryRevealed: false,
     // Draft of the meal being added
     step: 1,
     draft: { type: '', time: '', desc: '' },
+    editingMealId: null,     // set while an existing meal is open for editing (section 9d)
+    photoChanged: false,     // the participant picked or removed a photo in this form
     // { uid, kind:'tz', code, unitCode, quantity }
-    // | { uid, kind:'label', name, basis, per, amount, badge, source?, barcode?, unitGrams?, unitLabel?, offPer100?, offLastModified? }
+    // | { uid, kind:'label', name, basis, per, amount, badge, source?, barcode?, unitGrams?, unitLabel?, offPer100?, offLastModified?, usda? }
+    // | { uid, kind:'usda', source:'usda', food, portionKey, quantity }   (see section 9c)
     activeIngredients: [],
     scan: null,              // barcode product being confirmed (see section 9b)
     labelBarcode: null,      // barcode attached to the label form, when it was opened from a scan
+    labelOcr: null,          // values read from a label photo, until the product is added (2.7.0)
     finishedFood: true,
     leftoverPct: 25,
     currentPhotoDataUrl: null,
@@ -192,6 +197,7 @@ document.addEventListener('DOMContentLoaded', function () {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(renderSearchResults, 120);
     });
+    $('usda-search').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); runUsdaSearch(); } });
     $('leftover-slider').addEventListener('input', function (e) { setLeftoverPct(e.target.value); });
     $('meal-photo-input').addEventListener('change', handlePhotoSelect);
 
@@ -275,6 +281,7 @@ function savePersistedState() {
         registeredAt: appState.registeredAt,
         meals: appState.meals,
         savedCustomProducts: appState.savedCustomProducts,
+        usdaRecent: appState.usdaRecent,
         lastSyncAt: appState.sync.lastSyncAt
     }));
     if (!ok) {
@@ -290,6 +297,7 @@ function loadPersistedState() {
     try {
         const p = JSON.parse(raw);
         appState.savedCustomProducts = Array.isArray(p.savedCustomProducts) ? p.savedCustomProducts : [];
+        appState.usdaRecent = Array.isArray(p.usdaRecent) ? p.usdaRecent : [];
         appState.sync.lastSyncAt = p.lastSyncAt || '';
         if (p.isLocked && p.participantCode) {
             appState.isLocked = true;
@@ -596,7 +604,12 @@ function renderTimeline(tre) {
 }
 
 // "גבינת קוטג' 5% שומן, תנובה" → "גבינת קוטג' 5% שומן"
-function shortName(name) { return String(name).split(',')[0]; }
+// Hebrew names put the food first ("קוטג׳, 5%…"); English USDA names need the whole name ("Cheese, cottage, NFS").
+function shortName(name) {
+    const s = String(name);
+    if (/[\u0590-\u05FF]/.test(s) || !/[a-z]/i.test(s)) return s.split(',')[0];
+    return s.length > 48 ? s.slice(0, 46) + '…' : s;
+}
 
 function sumNutrition(meals) {
     const t = {}; NUT_KEYS.forEach(function (k) { t[k] = 0; });
@@ -659,9 +672,11 @@ function openMealDetail(mealId) {
             return '<div>' + NUT_SHORT[k] + '<b>' + ((k === 'cal' || k === 'calc' || k === 'sod') ? fmt0(v) : fmt1(v)) + ((m.missingNutrients || []).indexOf(k) !== -1 ? '*' : '') + '</b></div>';
         }).join('') + '</div>') +
         '<div class="tiny muted">נרשם ב-' + escapeHtml(new Date(m.enteredAt).toLocaleString('he-IL')) +
+            (m.editedAt ? ' · נערך ב-' + escapeHtml(new Date(m.editedAt).toLocaleString('he-IL')) : '') +
             (cloudEnabled() ? ' · ' + (m.syncStatus === 'synced' ? 'נשמר בענן ✓' : m.syncStatus === 'rejected' ? 'לא הועלה (' + escapeHtml(m.syncError || '') + ')' : 'ממתין להעלאה') : '') + '</div>';
     openInfoSheet(m.mealType + ' · ' + m.time, body,
-        '<button type="button" class="btn danger" style="flex:1;" onclick="deleteMeal(\'' + m.id + '\')">מחיקת הארוחה</button>' +
+        '<button type="button" class="btn danger" style="flex:1;" onclick="deleteMeal(\'' + m.id + '\')">מחיקה</button>' +
+        '<button type="button" class="btn primary" style="flex:1;" onclick="editMeal(\'' + m.id + '\')">עריכה</button>' +
         '<button type="button" class="btn" style="flex:1;" onclick="closeInfoSheet()">סגירה</button>');
 }
 
@@ -685,7 +700,7 @@ function showAbout() {
 function renderSourceFooter() {
     const meta = FoodDB.meta;
     $('source-footer').innerHTML = 'ערכים תזונתיים: מאגר צמרת, משרד הבריאות' +
-        (meta && meta.dataLastUpdated ? ' (' + formatDisplayDate(meta.dataLastUpdated) + ')' : '') + ' · גרסה ' + APP_VERSION;
+        (meta && meta.dataLastUpdated ? ' (' + formatDisplayDate(meta.dataLastUpdated) + ')' : '') + ' · USDA FoodData Central · גרסה ' + APP_VERSION;
 }
 
 // =============================================================================
@@ -698,39 +713,44 @@ function defaultMealType(now) {
     return 'ערב';
 }
 
-function openMealSheet() {
+function openMealSheet(editMeal) {
     const now = new Date();
     appState.step = 1;
-    appState.draft = {
-        type: defaultMealType(now),
-        time: String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'),
-        desc: ''
-    };
-    appState.activeIngredients = [];
+    appState.editingMealId = editMeal ? editMeal.id : null;
+    appState.draft = editMeal
+        ? { type: editMeal.mealType, time: editMeal.time, desc: editMeal.description || '', date: editMeal.date }
+        : { type: defaultMealType(now), time: String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'), desc: '', date: appState.selectedDate };
+    appState.activeIngredients = editMeal ? mealToActiveIngredients(editMeal) : [];
     appState.scan = null;
-    appState.leftoverPct = 25;
+    clearLabelOcr();
+    appState.leftoverPct = editMeal && !editMeal.finished ? editMeal.leftoverPct : 25;
     clearSelectedPhoto();
+    appState.photoChanged = false;
+    if (editMeal && editMeal.photo) showSelectedPhoto(editMeal.photo);
     $('meal-time-input').value = appState.draft.time;
-    $('meal-desc-input').value = '';
+    $('meal-desc-input').value = appState.draft.desc;
     $('food-search').value = '';
     $('search-results').innerHTML = '';
     $('search-hint').classList.remove('hidden');
-    $('meal-date-label').textContent = '(יום ' + appState.selectedDayName + ' ' + formatDisplayDate(appState.selectedDate) + ')';
+    $('meal-date-label').textContent = '(יום ' + dayNameForIso(appState.draft.date) + ' ' + formatDisplayDate(appState.draft.date) + ')';
     switchSource('tz');
     renderTypeChips();
-    setFinishedState(true);
+    setFinishedState(editMeal ? !!editMeal.finished : true);
     renderSheetStep();
     $('meal-sheet-root').classList.remove('hidden');
     document.body.style.overflow = 'hidden';
-    history.pushState({ sheet: 'meal' }, '');
+    // Opened from the meal details sheet: take over its back-step instead of adding one.
+    if (history.state && history.state.sheet === 'info') history.replaceState({ sheet: 'meal' }, '');
+    else history.pushState({ sheet: 'meal' }, '');
 }
 
 function draftHasContent() {
+    if (appState.editingMealId) return true;   // leaving an edit always asks, so changes are not lost silently
     return !!(appState.draft.desc.trim() || appState.activeIngredients.length || appState.currentPhotoDataUrl);
 }
 
 function closeMealSheet(fromPop) {
-    if (draftHasContent() && !confirm('לבטל את הארוחה? מה שהוזן לא יישמר.')) {
+    if (draftHasContent() && !confirm(appState.editingMealId ? 'לצאת בלי לשמור את השינויים? הארוחה תישאר כמו שהייתה.' : 'לבטל את הארוחה? מה שהוזן לא יישמר.')) {
         if (fromPop) history.pushState({ sheet: 'meal' }, '');
         return;
     }
@@ -756,7 +776,7 @@ function renderSheetStep() {
         const n = Number(el.dataset.step);
         el.className = 'step' + (n < s ? ' done' : n === s ? ' on' : '');
     });
-    $('sheet-title').textContent = s === 1 ? 'ארוחה חדשה' : (appState.draft.type + ' · ' + appState.draft.time);
+    $('sheet-title').textContent = s === 1 ? (appState.editingMealId ? 'עריכת ארוחה' : 'ארוחה חדשה') : (appState.draft.type + ' · ' + appState.draft.time);
     $('sheet-back').textContent = s === 1 ? 'ביטול' : 'חזרה';
     renderNextLabel();
     if (s === 2) renderSelectedIngredients();
@@ -766,7 +786,7 @@ function renderSheetStep() {
 
 function renderNextLabel() {
     const s = appState.step, n = appState.activeIngredients.length;
-    $('sheet-next').textContent = s === 3 ? 'שמירת הארוחה' : (s === 2 && n ? 'המשך (' + n + (n === 1 ? ' רכיב)' : ' רכיבים)') : 'המשך');
+    $('sheet-next').textContent = s === 3 ? (appState.editingMealId ? 'שמירת השינויים' : 'שמירת הארוחה') : (s === 2 && n ? 'המשך (' + n + (n === 1 ? ' רכיב)' : ' רכיבים)') : 'המשך');
 }
 
 function sheetBack() {
@@ -782,14 +802,14 @@ function sheetNext() {
         if (!appState.draft.type) { showToast('בחרו סוג ארוחה', 'error'); return; }
         if (!appState.draft.time) { showToast('נא להזין שעת אכילה', 'error'); $('meal-time-input').focus(); return; }
         if (!appState.draft.desc.trim()) { showToast('נא לתאר במילים מה אכלת', 'error'); $('meal-desc-input').focus(); return; }
-        if (appState.selectedDate === formatIsoDate(new Date())) {
+        if ((appState.draft.date || appState.selectedDate) === formatIsoDate(new Date())) {
             const now = new Date();
             if (timeToMinutes(appState.draft.time) > now.getHours() * 60 + now.getMinutes() + 10 &&
                 !confirm('השעה שהוזנה (' + appState.draft.time + ') מאוחרת מהשעה הנוכחית. להמשיך?')) return;
         }
     } else if (appState.step === 2) {
         if (!appState.activeIngredients.length) { showToast('הוסיפו לפחות רכיב אחד מהמאגר או מתווית אריזה', 'error'); return; }
-        if (appState.activeIngredients.some(function (i) { return i.kind === 'tz' && i.unitCode === null; })) {
+        if (appState.activeIngredients.some(ingredientNeedsPortion)) {
             showToast('בחרו גודל מנה לכל רכיב', 'error');
             const el = document.querySelector('.ing.needs-unit');
             if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -803,12 +823,16 @@ function sheetNext() {
     renderSheetStep();
 }
 
+function ingredientNeedsPortion(i) { return (i.kind === 'tz' && i.unitCode === null) || (i.kind === 'usda' && i.portionKey === null); }
+
 function switchSource(src) {
     document.querySelectorAll('#source-seg button').forEach(function (b) { b.classList.toggle('on', b.dataset.src === src); });
     $('src-tz').classList.toggle('hidden', src !== 'tz');
     $('src-label').classList.toggle('hidden', src !== 'label');
+    $('src-usda').classList.toggle('hidden', src !== 'usda');
     if (src === 'label') renderSavedCustomProducts();
     else clearLabelBarcode();
+    if (src === 'usda') { renderUsdaRecent(); renderUsdaResults(); }
 }
 
 // ---- Search
@@ -832,6 +856,7 @@ function renderSearchResults() {
             '<div class="results-empty">לא נמצא במאגר צמרת.<br>אם זה מוצר ארוז — סרקו את הברקוד שעל האריזה.</div>' +
             '<button type="button" class="scan-btn" onclick="openScanner()">' + SCAN_ICON + 'סריקת ברקוד</button>' +
             '<div class="or-line">אין ברקוד? <button type="button" class="link-btn" onclick="switchSource(\'label\')">הזנה ידנית מתווית האריזה</button></div>' +
+            '<div class="or-line">מזון כללי? <button type="button" class="link-btn" onclick="openUsdaWithQuery($(\'food-search\').value.trim())">חיפוש במאגר USDA (ארה״ב)</button></div>' +
             '</div></div>';
         return;
     }
@@ -845,7 +870,8 @@ function renderSearchResults() {
                 '<span class="rn"><b>' + escapeHtml(f.name) + '</b>' +
                 (blind ? '' : '<span>' + fmt0(f.n.cal) + ' קק״ל · ' + fmt1(f.n.pro) + ' ג׳ חלבון ל-100 ג׳</span>') +
                 '</span><span class="add">+</span></button>';
-        }).join('') + '</div>';
+        }).join('') + '</div>' +
+        '<div class="or-line">לא מצאתם? <button type="button" class="link-btn" onclick="openUsdaWithQuery($(\'food-search\').value.trim())">חיפוש במאגר USDA (ארה״ב)</button></div>';
 }
 
 function afterIngredientAdded(name) {
@@ -878,7 +904,7 @@ function renderSelectedIngredients() {
     box.innerHTML = '<div class="kicker">רכיבי הארוחה</div>' + appState.activeIngredients.map(function (item) {
         const rec = computeIngredient(item);
         if (!rec) return '';
-        const needsUnit = item.kind === 'tz' && item.unitCode === null;
+        const needsUnit = ingredientNeedsPortion(item);
         let portion = '';
         if (item.kind === 'tz') {
             const f = FoodDB.byCode[item.code];
@@ -886,16 +912,22 @@ function renderSelectedIngredients() {
                 const label = u[0] === GRAM_UNIT ? 'גרם' : unitName(u[0]) + ' · ' + fmt0(u[1]) + ' ג׳';
                 return '<button type="button" class="chip selectable' + (u[0] === item.unitCode ? ' on' : '') + '" onclick="updateIngredientUnit(\'' + item.uid + '\',' + u[0] + ')">' + escapeHtml(label) + '</button>';
             }).join('') + '</div>';
+        } else if (item.kind === 'usda') {
+            portion = (needsUnit ? '<div class="pick-unit">בחרו גודל מנה:</div>' : '') + '<div class="portion-chips">' + usdaPortionList(item.food).map(function (p) {
+                return '<button type="button" class="chip selectable' + (p.key === item.portionKey ? ' on' : '') + '" dir="auto" onclick="updateUsdaPortion(\'' + item.uid + '\',\'' + p.key + '\')">' + escapeHtml(usdaPortionChipLabel(p)) + '</button>';
+            }).join('') + '</div>';
         }
         const qty = item.kind === 'label' ? item.amount : item.quantity;
-        const unitLbl = item.kind === 'label' ? (item.basis === '100g' ? (item.unitLabel || 'גרם / מ"ל') : 'יחידות') : (item.unitCode === GRAM_UNIT ? 'גרם' : unitName(item.unitCode));
+        const unitLbl = item.kind === 'label' ? (item.basis === '100g' ? (item.unitLabel || 'גרם / מ"ל') : 'יחידות')
+            : item.kind === 'usda' ? (item.portionKey === 'g' ? 'גרם' : rec.unitName)
+            : (item.unitCode === GRAM_UNIT ? 'גרם' : unitName(item.unitCode));
         const calc = (rec.grams !== null && unitLbl !== 'גרם' ? '= <b>' + fmt0(rec.grams) + ' ג׳</b>' : '') +
             (blind ? '' : (rec.grams !== null && unitLbl !== 'גרם' ? ' · ' : '') + '<b>' + fmt0(rec.values.cal) + '</b> קק״ל');
-        const badge = item.kind === 'label' ? (item.badge || 'תווית') : 'צמרת';
+        const badge = item.kind === 'label' ? (item.badge || 'תווית') : item.kind === 'usda' ? 'USDA' : 'צמרת';
         const large = rec.grams !== null && rec.grams > LARGE_PORTION_G
             ? '<div class="chip warn sm">כמות גדולה (' + fmt0(rec.grams) + ' ג׳) — בדקו שהמנה והכמות נכונות</div>' : '';
         return '<div class="ing panel' + (needsUnit ? ' needs-unit' : '') + '">' +
-            '<div class="ing-top"><div class="ing-name"><span class="src' + (item.barcode ? ' off' : '') + '">' + escapeHtml(badge) + '</span>' + escapeHtml(rec.name) + '</div>' +
+            '<div class="ing-top"><div class="ing-name"' + (item.kind === 'usda' ? ' dir="auto"' : '') + '><span class="src' + (item.barcode ? ' off' : item.kind === 'usda' ? ' usda' : '') + '">' + escapeHtml(badge) + '</span>' + escapeHtml(rec.name) + '</div>' +
             '<button type="button" class="ing-x" aria-label="הסרה" onclick="removeIngredient(\'' + item.uid + '\')">✕</button></div>' +
             portion +
             (needsUnit ? '' : '<div class="ing-bottom"><div class="stepper">' +
@@ -918,7 +950,7 @@ function updateIngredientQuantity(uid, deltaOrExact, isExact) {
     const item = appState.activeIngredients.find(function (i) { return i.uid === uid; });
     if (!item) return;
     const field = item.kind === 'label' ? 'amount' : 'quantity';
-    const isGrams = item.kind === 'label' ? item.basis === '100g' && !(item.unitGrams > 1) : item.unitCode === GRAM_UNIT;
+    const isGrams = item.kind === 'label' ? item.basis === '100g' && !(item.unitGrams > 1) : item.kind === 'usda' ? item.portionKey === 'g' : item.unitCode === GRAM_UNIT;
     const step = isGrams ? 10 : 0.5;
     if (isExact) {
         const parsed = parseFloat(deltaOrExact);
@@ -972,15 +1004,263 @@ function handleAddCustomLabelProduct() {
     if (isNaN(eaten) || eaten <= 0) { showToast('נא להזין כמות שנאכלה', 'error'); return; }
 
     const bc = appState.labelBarcode;   // set when the form was opened from a barcode scan
-    const extra = bc ? { source: bc.source, barcode: bc.barcode, offPer100: bc.offPer100, offLastModified: bc.offLastModified } : { source: 'label' };
+    const extra = bc ? { source: bc.source, barcode: bc.barcode, offPer100: bc.offPer100, offLastModified: bc.offLastModified, usda: bc.usda || null } : { source: 'label' };
+    const ocr = labelOcrAudit(per);
+    if (ocr) {
+        extra.labelOcr = ocr;
+        if (extra.source === 'label') extra.source = 'label_photo';
+    }
     if ($('lbl-save-personal').checked) {
         saveCustomProduct(Object.assign({ name: name, basis: basis, per: per }, extra));
     }
     appState.activeIngredients.push(Object.assign({ uid: newId('ing'), kind: 'label', name: name, basis: basis, per: per, amount: eaten, badge: bc ? 'ברקוד' : 'תווית' }, extra));
     ['lbl-name', 'lbl-cal', 'lbl-pro', 'lbl-carb', 'lbl-fat', 'lbl-calc', 'lbl-sod'].forEach(function (id) { $(id).value = ''; });
+    clearLabelOcr();
     $('lbl-eaten-amount').value = basis === '100g' ? '100' : '1';
     switchSource('tz');
     afterIngredientAdded(name);
+}
+
+// ---- Nutrition label photo → numbers (2.7.0)
+// The server turns the photo into text with Google Drive's free OCR; this turns the text into values
+// per 100 g. OCR text comes in two shapes: "row name + its number" on one line, or all row names
+// first and the numbers after them (a table read column by column). Both are handled; when the
+// numbers are matched by order, the alignment whose calories agree with protein/carbs/fat wins.
+// Rows we don't keep (saturated fat, sugars, fibre…) are still recognised so they use up their number.
+const LABEL_ROWS = [
+    { key: 'satfat', re: /רוויות|רווי|saturat|saturad|saturé/i },
+    { key: 'trans', re: /טראנס|\btrans\b/i },
+    { key: 'chol', re: /כולסטרול|cholest|colest/i },
+    { key: 'polyol', re: /פוליאול|polyol/i },
+    { key: 'tsp', re: /כפיות\s*סוכר|כפיות/ },          // Israeli labels: "teaspoons of sugar" row
+    { key: 'sugar', re: /סוכרים|סוכר|sugars?\b|azúcar|açúcar|sucres/i },
+    { key: 'fiber', re: /סיבים|fibre|fiber|fibra/i },
+    { key: 'cal', re: /אנרגיה|קלוריות|energ|calorie|kcal/i },
+    { key: 'fat', re: /שומנים|שומן|\bfat\b|lipid|grasas|matières grasses|\bfett\b/i },
+    { key: 'carb', re: /פחמימות|carbohydrate|hidratos|glucides|kolhydrat/i },
+    { key: 'pro', re: /חלבונים|חלבון|protein|proteína|protéine/i },
+    { key: 'sod', re: /נתרן|sodium|sodio/i },
+    { key: 'salt', re: /\bמלח\b|\bsalt\b|\bsel\b|\bsal\b/i },
+    { key: 'calc', re: /סידן|calcium|calcio/i }
+];
+const LABEL_RANGE = { cal: 950, pro: 100, carb: 100, fat: 100, sod: 40000, calc: 3000 };   // max per 100 g
+const CORE_LABEL_KEYS = ['cal', 'pro', 'carb', 'fat'];
+// "per serving" columns: למנה / ליחידה / בכף / בכוס… or a serving size in brackets such as "(15 ג')"
+const LABEL_SERVING_RE = /למנה|ליחידה|לפרוסה|בכף|בכפית|בכוס|בפרוסה|ביחידה|במנה|per serving|per portion|por porci|\(\s*\d+(?:[.,]\d+)?\s*(?:ג'|גרם|גר'|g|מ"ל|ml)\s*\)/i;
+const LABEL_NUM_RE = /(?:פחות\s*מ-?\s*|<\s*)?(\d+(?:[.,]\d+)?)/g;
+
+function labelNum(s) { return parseFloat(String(s).replace(',', '.')); }
+
+// Finds the row names in one line and splits the line into pieces, one per row name.
+function labelSegments(line) {
+    const hits = [];
+    LABEL_ROWS.forEach(function (row) {
+        const re = new RegExp(row.re.source, 'gi');
+        let m;
+        while ((m = re.exec(line))) {
+            if (hits.some(function (h) { return m.index >= h.start && m.index < h.end; })) continue;
+            hits.push({ key: row.key, start: m.index, end: m.index + m[0].length });
+        }
+    });
+    hits.sort(function (a, b) { return a.start - b.start; });
+    // "שומן רוויות" / "שומן טראנס": the general word right before a specific one belongs to it
+    for (let i = hits.length - 2; i >= 0; i--) {
+        const gap = line.slice(hits[i].end, hits[i + 1].start);
+        if (hits[i].key !== hits[i + 1].key && /^[\s\-–\/]*$/.test(gap) && ['fat', 'carb', 'cal'].indexOf(hits[i].key) !== -1) hits.splice(i, 1);
+    }
+    const segs = [];
+    hits.forEach(function (h, i) {
+        const text = line.slice(h.end, i + 1 < hits.length ? hits[i + 1].start : line.length);
+        const prev = segs[segs.length - 1];
+        // "Energy/Energie/Energía" or "שומן … שומנים": one row written several ways
+        if (prev && prev.key === h.key && !/\d/.test(prev.text)) { prev.text = text; return; }
+        segs.push({ key: h.key, text: text });
+    });
+    return segs;
+}
+
+// The first value in a piece of a line, ignoring "(גרם)", "(100 גרם)" and similar.
+function labelSegmentValue(key, text) {
+    const t = text.replace(/\([^)]*\)?/g, ' ');
+    if (key === 'cal') {
+        const kcal = t.match(/(\d+(?:[.,]\d+)?)\s*(?:kcal|קק"?ל|קלוריות)/i);
+        if (kcal) return labelNum(kcal[1]);
+        const kj = t.match(/(\d+(?:[.,]\d+)?)\s*(?:kj|קילו\s*ג'?ול)/i);
+        if (kj && !/kcal/i.test(t)) return Math.round(labelNum(kj[1]) / 4.184);
+    }
+    // skip package sizes ("1.5 ליטר", "500 מ"ל") printed next to a row name
+    const re = new RegExp(LABEL_NUM_RE.source + '(?![\\d.,])(?!\\s*(?:liter|litre|ליטר|ml\\b|מ"ל|kg\\b|ק"ג|l\\b))', 'gi');
+    const m = re.exec(t);
+    return m ? labelNum(m[1]) : null;
+}
+
+function labelAtwaterOk(per) {
+    if ([per.cal, per.pro, per.carb, per.fat].some(function (v) { return v === null || v === undefined; })) return null;
+    const est = 4 * per.pro + 4 * per.carb + 9 * per.fat;
+    return Math.abs(per.cal - est) <= Math.max(10, 0.2 * per.cal);
+}
+
+function parseNutritionLabelText(text) {
+    const lines = String(text || '').replace(/\*+/g, '').replace(/\\(?=\S)/g, '').replace(/[״”“]/g, '"').replace(/[׳’]/g, "'")
+        .split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+    const inline = {};        // key → value found on the row's own line
+    const pending = [];       // row names without a number, in reading order
+    const queue = [];         // lines that are just a number, in reading order
+    lines.forEach(function (line) {
+        // a line that is only a number (maybe with g / mg / a stray symbol)
+        const bare = line.match(/^[^\dא-תA-Za-z]{0,2}(\d+(?:[.,]\d+)?)\s*(?:g|mg|גרם|מ"ג|ג'|%)?\s*$/i);
+        if (bare) {
+            // numbers printed before the table (volume, dates…) are not table values
+            if (pending.length && bare[1].replace(/\D/g, '').length <= 6) queue.push(labelNum(bare[1]));
+            return;
+        }
+        labelSegments(line).forEach(function (seg) {
+            const v = labelSegmentValue(seg.key, seg.text);
+            if (v !== null) { if (!(seg.key in inline)) inline[seg.key] = v; }
+            // each row once: multi-language labels repeat the same row name in several lines
+            else if (!(seg.key in inline) && pending.indexOf(seg.key) === -1) pending.push(seg.key);
+        });
+    });
+
+    function build(skip) {
+        const vals = Object.assign({}, inline);
+        const rows = pending.filter(function (k) { return !(k in inline); });
+        let fromQueue = false;
+        rows.forEach(function (k, i) {
+            const v = queue[i + skip];
+            if (v !== undefined && !(k in vals)) { vals[k] = v; if (CORE_LABEL_KEYS.indexOf(k) !== -1) fromQueue = true; }
+        });
+        if (vals.sod === undefined && vals.salt !== undefined) vals.sod = Math.round(vals.salt * 400);   // salt g → sodium mg
+        const per = {};
+        let valid = 0;
+        Object.keys(LABEL_RANGE).forEach(function (k) {
+            const v = vals[k];
+            per[k] = (v !== undefined && v >= 0 && v <= LABEL_RANGE[k]) ? v : null;
+            if (per[k] !== null) valid++;
+        });
+        const atw = labelAtwaterOk(per);
+        return { per: per, valid: valid, atwaterOk: atw, fromQueue: fromQueue, score: valid + (atw === true ? 5 : atw === false ? -5 : 0) };
+    }
+    let best = build(0);
+    for (let s = 1; s <= 3 && s < queue.length; s++) {
+        const c = build(s);
+        if (c.score > best.score) best = c;
+    }
+    const core = CORE_LABEL_KEYS.filter(function (k) { return best.per[k] !== null; }).length;
+    // A second column (per serving / per tablespoon…) read column by column can't be told apart from
+    // the 100 g column by order alone, so such a read is not trusted.
+    const twoColumns = best.fromQueue && LABEL_SERVING_RE.test(lines.join(' '));
+    const basis = /ל-?\s*100|100\s*(?:גרם|ג'|מ"ל|g\b|ml\b)|per 100/i.test(text) || !/למנה|ליחידה|per serving/i.test(text) ? '100g' : 'unit';
+    return {
+        per: best.per, basis: basis, atwaterOk: twoColumns ? null : best.atwaterOk, twoColumns: twoColumns,
+        status: twoColumns ? 'two_columns' : core === 4 ? 'ok' : best.valid > 0 ? 'partial' : 'none',
+        found: Object.keys(best.per).filter(function (k) { return best.per[k] !== null; })
+    };
+}
+
+const LABEL_FIELD_IDS = { cal: 'lbl-cal', pro: 'lbl-pro', carb: 'lbl-carb', fat: 'lbl-fat', calc: 'lbl-calc', sod: 'lbl-sod' };
+const LABEL_OCR_ERRORS = {
+    ocr_limit: 'הגעתם למספר הצילומים המרבי לשעות האחרונות. אפשר להקליד את הערכים מהתווית.',
+    bad_image: 'לא ניתן לשלוח את התמונה. נסו לצלם שוב.',
+    offline: 'אין חיבור לאינטרנט — קריאת התווית צריכה חיבור. נסו שוב כשיש קליטה, או הקלידו את הערכים.',
+    no_server: 'קריאת תווית מתמונה עובדת רק אחרי הרשמה למחקר.'
+};
+let labelOcrSeq = 0;
+
+function setLabelOcrNote(kind, text) {
+    const n = $('lbl-ocr-note');
+    ['ok', 'warn', 'info'].forEach(function (c) { n.classList.toggle(c, c === kind); });
+    n.textContent = text;
+    n.classList.toggle('hidden', !text);
+}
+
+function clearLabelOcr() {
+    appState.labelOcr = null;
+    setLabelOcrNote('', '');
+    Object.keys(LABEL_FIELD_IDS).forEach(function (k) { $(LABEL_FIELD_IDS[k]).classList.remove('ocr-filled'); });
+}
+
+function startLabelPhoto() {
+    if (!cloudEnabled() || !appState.isLocked) { setLabelOcrNote('warn', LABEL_OCR_ERRORS.no_server); return; }
+    $('lbl-photo-input').value = '';
+    $('lbl-photo-input').click();
+}
+
+async function handleLabelPhoto(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { setLabelOcrNote('warn', LABEL_OCR_ERRORS.offline); return; }
+    const seq = ++labelOcrSeq;
+    openInfoSheet('קורא את התווית…', '<div class="scan-loading"><span class="spinner" aria-hidden="true"></span>קורא את המספרים מהתמונה. זה לוקח כמה שניות.</div>');
+    let res;
+    try {
+        const dataUrl = await new Promise(function (resolve, reject) {
+            const r = new FileReader();
+            r.onload = function (ev) { resolve(ev.target.result); };
+            r.onerror = reject;
+            r.readAsDataURL(file);
+        });
+        const jpeg = await resizeImage(dataUrl, 2000, 0.85);   // enough detail for small print
+        res = await apiCall('readLabel', {
+            participantCode: appState.participantCode,
+            imageBase64: jpeg.split(',')[1],
+            barcode: appState.labelBarcode ? appState.labelBarcode.barcode : ''
+        });
+    } catch (err) {
+        res = { ok: false, error: navigator.onLine === false ? 'offline' : 'network' };
+    }
+    if (seq !== labelOcrSeq || $('info-sheet-root').classList.contains('hidden')) return;   // cancelled
+    closeInfoSheet();
+    applyLabelOcrResult(res);
+}
+
+// Fills the form only when the values hang together (calories ≈ 4×protein + 4×carbs + 9×fat).
+// A doubtful read fills nothing: wrong numbers that look filled-in are worse than empty fields.
+function applyLabelOcrResult(res) {
+    clearLabelOcr();
+    if (!res || !res.ok) {
+        setLabelOcrNote('warn', LABEL_OCR_ERRORS[res && res.error] || 'קריאת התמונה לא הצליחה. נסו לצלם שוב, או הקלידו את הערכים.');
+        return;
+    }
+    const parsed = parseNutritionLabelText(res.text);
+    if (parsed.twoColumns) {
+        setLabelOcrNote('warn', 'בתווית יש שתי עמודות (ל-100 גרם ולמנה). צלמו שוב כשאצבע מכסה את עמודת המנה, כך שרק שמות השורות ועמודת ה-100 גרם בתמונה. אפשר גם להקליד את הערכים.');
+        return;
+    }
+    if (parsed.atwaterOk !== true) {
+        setLabelOcrNote('warn', 'לא הצלחנו לקרוא את הטבלה בוודאות. צלמו שוב: האריזה ישרה (לא מעוגלת), הטבלה ממלאת את התמונה, בלי השתקפות אור. אפשר גם להקליד את הערכים.');
+        return;
+    }
+    const read = {};
+    $('lbl-basis').value = parsed.basis;
+    updateLabelBasisLabels();
+    Object.keys(LABEL_FIELD_IDS).forEach(function (k) {
+        const el = $(LABEL_FIELD_IDS[k]);
+        if (parsed.per[k] === null) { el.value = ''; return; }
+        el.value = String(parsed.per[k]);
+        el.classList.add('ocr-filled');
+        read[k] = parsed.per[k];
+    });
+    appState.labelOcr = {
+        method: 'google_drive_ocr', photoUrl: res.photoUrl || null, photoFileId: res.photoFileId || null,
+        readAt: new Date().toISOString(), basis: parsed.basis, read: read, atwaterOk: true
+    };
+    const missing = ['cal', 'pro', 'carb', 'fat'].filter(function (k) { return parsed.per[k] === null; });
+    setLabelOcrNote(missing.length ? 'warn' : 'ok', 'המספרים נקראו מהתמונה (מסומנים בירוק). השוו אותם לתווית ותקנו אם משהו שונה.' +
+        (missing.length ? ' חסר: ' + missing.map(function (k) { return NUT_SHORT[k]; }).join(', ') + '.' : ''));
+    if (!$('lbl-name').value.trim()) $('lbl-name').focus();
+}
+
+// What the participant changed after the photo was read (kept with the ingredient for the research team).
+function labelOcrAudit(per) {
+    const o = appState.labelOcr;
+    if (!o) return null;
+    const edited = Object.keys(LABEL_FIELD_IDS).filter(function (k) {
+        const before = o.read[k] === undefined ? null : o.read[k];
+        const after = per[k] === undefined ? null : per[k];
+        return before !== after;
+    });
+    return { method: o.method, photoUrl: o.photoUrl, photoFileId: o.photoFileId, readAt: o.readAt, read: o.read, atwaterOk: o.atwaterOk, edited: edited };
 }
 
 // Saves to "My products". A product with a barcode replaces any earlier one with the same barcode or name.
@@ -989,7 +1269,7 @@ function saveCustomProduct(p) {
         return normalizeText(x.name) !== normalizeText(p.name) && !(p.barcode && x.barcode === p.barcode);
     });
     const rec = { id: newId('cp'), name: p.name, basis: p.basis, per: p.per };
-    ['source', 'barcode', 'offPer100', 'offLastModified', 'servingGrams', 'packageGrams', 'brand'].forEach(function (k) {
+    ['source', 'barcode', 'offPer100', 'offLastModified', 'usda', 'servingGrams', 'packageGrams', 'brand', 'labelOcr'].forEach(function (k) {
         if (p[k] !== undefined && p[k] !== null) rec[k] = p[k];
     });
     appState.savedCustomProducts.unshift(rec);
@@ -1008,7 +1288,8 @@ function addSavedCustomToMeal(customId) {
         uid: newId('ing'), kind: 'label', name: cp.name, basis: cp.basis, per: savedProductPer(cp),
         amount: cp.basis === '100g' ? 100 : 1, badge: cp.barcode ? 'ברקוד' : 'שמור',
         source: cp.source || 'label', barcode: cp.barcode || null,
-        offPer100: cp.offPer100 || null, offLastModified: cp.offLastModified || null
+        offPer100: cp.offPer100 || null, offLastModified: cp.offLastModified || null, usda: cp.usda || null,
+        labelOcr: cp.labelOcr || null
     };
     if (cp.basis === '100g' && cp.servingGrams > 1) {   // scanned product: count in servings
         item.amount = 1;
@@ -1042,9 +1323,14 @@ const ZXING_SRC = 'vendor/zxing-library-0.21.3.min.js';
 const SCAN_INTERVAL_MS = 180;
 const SOURCE_LABELS = {
     tzameret: 'צמרת',
+    tzameret_archived: 'צמרת (ערכים שמורים מגרסת מאגר קודמת)',
     label: 'תווית אריזה',
+    label_photo: 'תווית אריזה — נקרא מצילום ונבדק על ידי המשתתף',
     openfoodfacts: 'ברקוד — Open Food Facts (אושר מול התווית)',
-    openfoodfacts_corrected: 'ברקוד — ערכים תוקנו/הושלמו לפי התווית'
+    openfoodfacts_corrected: 'ברקוד — ערכים תוקנו/הושלמו לפי התווית',
+    usda: 'USDA FoodData Central',
+    usda_barcode: 'ברקוד — USDA FoodData Central (אושר מול התווית)',
+    usda_barcode_corrected: 'ברקוד — USDA, ערכים תוקנו/הושלמו לפי התווית'
 };
 const SCAN_ICON = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">' +
     '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8v8M10 8v8M13 8v8M16 8v8"/></svg>';
@@ -1055,7 +1341,7 @@ const OFF_NUTRIENTS = {
     satfat: ['saturated-fat_100g', 1], iron: ['iron_100g', 1000], chol: ['cholesterol_100g', 1000]
 };
 const BARCODE_NOTES = {
-    not_found: 'המוצר עדיין לא קיים במאגר הברקודים. הקלידו את הערכים מהתווית — זה לוקח פחות מדקה.',
+    not_found: 'המוצר עדיין לא קיים במאגר הברקודים. צלמו את טבלת הערכים שעל האריזה — האפליקציה תמלא את המספרים.',
     incomplete: 'המוצר נמצא, אבל חלק מהערכים חסרים או לא סבירים. השלימו ובדקו אותם מול התווית.',
     corrected: 'תקנו את הערכים כך שיהיו זהים לתווית שעל האריזה.',
     offline: 'אין חיבור לאינטרנט, לכן אי אפשר לחפש את הברקוד. הקלידו את הערכים מהתווית — הברקוד יישמר.',
@@ -1097,6 +1383,7 @@ function parseOffProduct(json, code) {
     const name = /[\u0590-\u05FF]/.test(main) ? main : (he || main);
     const hasCore = ['cal', 'pro', 'carb', 'fat'].every(function (k) { return per[k] !== null; });
     return {
+        source: 'openfoodfacts',
         barcode: code,
         name: name,
         brand: String(p.brands || '').split(',')[0].trim(),
@@ -1154,7 +1441,7 @@ async function lookupBarcode(rawCode) {
     if (navigator.onLine === false) { openLabelFormForBarcode(code, null, 'offline'); return; }
     const seq = ++lookupSeq;
     openInfoSheet('מחפש את המוצר…', '<div class="scan-loading"><span class="spinner" aria-hidden="true"></span>בודק את הברקוד ' + ltr(code) + ' במאגר המוצרים…</div>');
-    const res = await fetchOffProduct(code);
+    const res = await fetchBarcodeProduct(code);
     if (seq !== lookupSeq || $('info-sheet-root').classList.contains('hidden')) return;   // participant cancelled
     if (res.status === 'found' && res.product.complete) showBarcodeFound(res.product);
     else if (res.status === 'found') openLabelFormForBarcode(code, res.product, 'incomplete');
@@ -1202,7 +1489,7 @@ function renderBarcodeFound() {
             '</div>' +
             '<div class="kicker">ערכים תזונתיים ל-100 גרם / 100 מ"ל</div>' +
             '<div class="ntable">' + CORE_KEYS.map(cell).join('') + '</div>' +
-            '<div class="tiny muted">מקור: Open Food Facts' + (p.lastModified ? ' · עודכן ' + formatDisplayDate(p.lastModified.slice(0, 10)) : '') + '</div>' +
+            '<div class="tiny muted">מקור: ' + (p.source === 'usda' ? 'USDA FoodData Central (מוצר אמריקאי)' : 'Open Food Facts') + (p.lastModified ? ' · עודכן ' + formatDisplayDate(p.lastModified.slice(0, 10)) : '') + '</div>' +
         '</div>' +
         '<div><div class="q">האם הערכים זהים לתווית שעל האריזה?</div>' +
             '<div class="yesno" style="margin-top:8px;">' +
@@ -1263,14 +1550,16 @@ function addScannedProduct() {
     if (s.confirmed !== true) { showToast('ענו קודם: האם הערכים זהים לתווית?', 'error'); return; }
     const p = s.product;
     const per = Object.assign({}, p.per);
+    const isUsda = p.source === 'usda';
     const item = {
         uid: newId('ing'), kind: 'label', name: p.name, basis: '100g', per: per, amount: s.qty, badge: 'ברקוד',
-        source: 'openfoodfacts', barcode: p.barcode, offPer100: Object.assign({}, p.per), offLastModified: p.lastModified
+        source: isUsda ? 'usda_barcode' : 'openfoodfacts', barcode: p.barcode,
+        offPer100: isUsda ? null : Object.assign({}, p.per), offLastModified: isUsda ? null : p.lastModified, usda: isUsda ? p.usda : null
     };
     if (s.portion.grams > 1) { item.unitGrams = s.portion.grams; item.unitLabel = portionLabel(s.portion); }
     saveCustomProduct({
-        name: p.name, basis: '100g', per: per, source: 'openfoodfacts', barcode: p.barcode, offPer100: item.offPer100,
-        offLastModified: p.lastModified, servingGrams: p.servingGrams, packageGrams: p.packageGrams, brand: p.brand
+        name: p.name, basis: '100g', per: per, source: item.source, barcode: p.barcode, offPer100: item.offPer100,
+        offLastModified: item.offLastModified, usda: item.usda, servingGrams: p.servingGrams, packageGrams: p.packageGrams, brand: p.brand
     });
     appState.activeIngredients.push(item);
     appState.scan = null;
@@ -1285,11 +1574,13 @@ function openLabelFormForBarcode(code, product, reason) {
     releaseScannerHistory();
     appState.scan = null;
     switchSource('label');
+    clearLabelOcr();
     appState.labelBarcode = {
         barcode: code,
-        source: product ? 'openfoodfacts_corrected' : 'label',
-        offPer100: product ? Object.assign({}, product.per) : null,
-        offLastModified: product ? product.lastModified : null
+        source: !product ? 'label' : product.source === 'usda' ? 'usda_barcode_corrected' : 'openfoodfacts_corrected',
+        offPer100: product && product.source !== 'usda' ? Object.assign({}, product.per) : null,
+        offLastModified: product && product.source !== 'usda' ? product.lastModified : null,
+        usda: product && product.source === 'usda' ? product.usda : null
     };
     $('lbl-barcode-wrap').classList.remove('hidden');
     $('lbl-scan-btn').classList.add('hidden');
@@ -1480,6 +1771,445 @@ function closeScanner(fromPop, handoff) {
     if (!fromPop && !handoff) releaseScannerHistory();
 }
 
+// =============================================================================
+// 9c. USDA FoodData Central (US Department of Agriculture, public domain)
+// =============================================================================
+// A separate source from Tzameret: values are never mixed. Every USDA item keeps
+// its FDC ID, data type, publication date and the per-100 g values used, so the
+// research team can audit it. Food names are English only; a Hebrew search is
+// turned into an English query (usda-glossary.js) and the English query is shown.
+const USDA_API = 'https://api.nal.usda.gov/fdc/v1/';
+const USDA_TIMEOUT_MS = 15000;
+const USDA_GENERIC_TYPES = ['Foundation', 'SR Legacy', 'Survey (FNDDS)'];
+const USDA_TYPE_LABELS = { 'Foundation': 'USDA Foundation', 'SR Legacy': 'USDA SR Legacy', 'Survey (FNDDS)': 'USDA FNDDS', 'Branded': 'USDA ממותג' };
+const USDA_RECENT_MAX = 15;
+// Our key → USDA nutrient IDs in order of preference, and the unit we store.
+const USDA_NUTRIENTS = {
+    cal: [1008, 2048, 2047, 1062], pro: [1003], carb: [1005, 1050], fat: [1004, 1085], calc: [1087], sod: [1093],
+    fiber: [1079], sugar: [2000, 1063], satfat: [1258], iron: [1089], chol: [1253]
+};
+const USDA_ENERGY_SOURCE = { 1008: 'energy', 2048: 'atwater_specific', 2047: 'atwater_general', 1062: 'energy_kj' };
+const OUR_UNIT = { cal: 'kcal', pro: 'g', carb: 'g', fat: 'g', calc: 'mg', sod: 'mg', fiber: 'g', sugar: 'g', satfat: 'g', iron: 'mg', chol: 'mg' };
+const USDA_NOTES = {
+    rate_limit: 'הגענו למגבלת החיפושים במאגר USDA לשעה זו. נסו שוב מאוחר יותר, או חפשו במאגר צמרת / הזינו מתווית.',
+    error: 'מאגר USDA לא זמין כרגע. נסו שוב בעוד רגע, או חפשו במאגר צמרת / הזינו מתווית.',
+    offline: 'אין חיבור לאינטרנט — מאגר USDA זמין רק עם חיבור. אפשר לחפש במאגר צמרת.'
+};
+// English household measures → Hebrew (exact phrase only; anything else is shown in English).
+const USDA_PORTION_HE = {
+    'cup': 'כוס', 'cup (not packed)': 'כוס', 'cup, chopped': 'כוס קצוץ', 'cup, chopped or diced': 'כוס קצוץ', 'cup, diced': 'כוס קוביות',
+    'cup, sliced': 'כוס פרוסות', 'cup, shredded': 'כוס מגורר', 'cup, mashed': 'כוס מעוך', 'cup, cooked': 'כוס מבושל', 'cup, whole': 'כוס שלמים',
+    'tbsp': 'כף', 'tablespoon': 'כף', 'tsp': 'כפית', 'teaspoon': 'כפית', 'slice': 'פרוסה', 'oz': 'אונקיה', 'fl oz': 'אונקיית נוזל',
+    'piece': 'יחידה', 'each': 'יחידה', 'item': 'יחידה', 'medium': 'יחידה בינונית', 'large': 'יחידה גדולה', 'small': 'יחידה קטנה',
+    'extra large': 'יחידה גדולה מאוד', 'serving': 'מנה', 'container': 'מיכל', 'package': 'אריזה', 'bar': 'חטיף', 'cookie': 'עוגייה',
+    'cup, pureed': 'כוס מחית', 'cup, cubes': 'כוס קוביות', 'cup, halves': 'כוס חצאים', 'cup, pieces': 'כוס חתיכות', 'cup, raw': 'כוס (לא מבושל)',
+    'fruit': 'פרי', 'fruit, without skin and seed': 'פרי (בלי קליפה וגרעין)', 'fruit, without skin and seeds': 'פרי (בלי קליפה וגרעינים)',
+    'nlea serving': 'מנה לפי תווית אמריקאית (NLEA)', 'small (6" long)': 'יחידה קטנה', 'serving (serving)': 'מנה',
+    'racc': 'מנה מקובלת בארה״ב (RACC)', 'quantity not specified': 'מנה רגילה (כמות לא צוינה)', 'egg': 'ביצה', 'clove': 'שן', 'stalk': 'גבעול', 'leaf': 'עלה'
+};
+
+function usdaKey() { return CFG.USDA_API_KEY || 'DEMO_KEY'; }
+
+// The USDA server rejects raw ( ) ("Survey (FNDDS)") and an encoded comma in the data-type list (HTTP 400),
+// so parentheses are encoded and commas are left as they are.
+function usdaEncode(v) {
+    return encodeURIComponent(v).replace(/[()]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); }).replace(/%2C/g, ',');
+}
+
+function usdaUrl(path, params) {
+    const q = Object.assign({ api_key: usdaKey() }, params || {});
+    return USDA_API + path + '?' + Object.keys(q).map(function (k) { return k + '=' + usdaEncode(q[k]); }).join('&');
+}
+
+async function usdaGet(path, params) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, USDA_TIMEOUT_MS) : null;
+    try {
+        const resp = await fetch(usdaUrl(path, params), { signal: ctrl ? ctrl.signal : undefined, headers: { Accept: 'application/json' } });
+        if (resp.status === 429) return { status: 'rate_limit' };
+        if (resp.status === 404) return { status: 'not_found' };
+        if (!resp.ok) return { status: 'error' };
+        return { status: 'ok', json: await resp.json() };
+    } catch (e) {
+        return { status: 'error' };
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+// ---- Hebrew → English query
+let usdaGlossary = null;
+function usdaGlossaryMap() {
+    if (usdaGlossary) return usdaGlossary;
+    usdaGlossary = {};
+    const src = window.USDA_HE_EN || {};
+    Object.keys(src).forEach(function (k) { usdaGlossary[normalizeText(k)] = src[k]; });
+    return usdaGlossary;
+}
+
+// Fallback for Hebrew words not in the word list: Tzameret names every food in Hebrew and English, so the
+// English word shared by most foods whose Hebrew name has this word is its translation
+// (e.g. קינמון → "Spices, cinnamon, ground", "Cake, yeast, cinnamon…" → cinnamon). Needs ≥ 2 foods that
+// agree; otherwise the word is reported as untranslated rather than guessed.
+const TZ_EN_STOP = ('with without and or the for from raw cooked nfs fresh frozen canned plain includes including made type style ' +
+    'home homemade prepared commercial ready drained boiled baked fried roasted regular enriched unenriched fortified salted unsalted ' +
+    'sweetened unsweetened added fat low reduced free whole ground dried flavored flavor mix mixed product products assorted ' +
+    'kosher light diet natural instant powder sauce filling filled coated topping small large medium').split(' ');
+const tzWordCache = {};
+function tzameretWordToEnglish(word) {
+    if (!FoodDB.loaded || word.length < 2 || !/[֐-׿]/.test(word)) return null;
+    if (Object.prototype.hasOwnProperty.call(tzWordCache, word)) return tzWordCache[word];
+    const foods = [];
+    for (let i = 0; i < FoodDB.foods.length && foods.length < 60; i++) {
+        const f = FoodDB.foods[i];
+        if (!f.en) continue;
+        const he = f.norm.split(' | ')[0].split(' ');
+        if (he.some(function (t) { return t === word || (t.length > 2 && t.slice(1) === word && /^[והבלמכש]/.test(t)); })) foods.push(f);
+    }
+    let best = null;
+    if (foods.length >= 2) {
+        const count = {};
+        foods.forEach(function (f) {
+            const seen = {};
+            normalizeText(f.en).split(' ').forEach(function (w) {
+                if (w.length < 3 || !/^[a-z]+$/.test(w) || TZ_EN_STOP.indexOf(w) !== -1 || seen[w]) return;
+                seen[w] = true;
+                count[w] = (count[w] || 0) + 1;
+            });
+        });
+        const ranked = Object.keys(count).sort(function (a, b) { return count[b] - count[a]; });
+        const need = Math.max(2, Math.ceil(foods.length * 0.5));
+        if (ranked.length && count[ranked[0]] >= need && !(ranked[1] && count[ranked[1]] === count[ranked[0]])) best = ranked[0];
+    }
+    tzWordCache[word] = best;
+    return best;
+}
+
+// Pure: returns { en: 'english query', missing: [hebrew words with no translation] }.
+function translateQueryToEnglish(query) {
+    const g = usdaGlossaryMap();
+    const words = normalizeText(query).split(' ').filter(Boolean);
+    const out = [], missing = [];
+    const lookup = function (w) {
+        if (g[w]) return g[w];
+        if (/^[והבלמכש]/.test(w) && w.length > 2 && g[w.slice(1)]) return g[w.slice(1)];   // prefix letter (ו/ה/ב/ל…)
+        const stem = w.replace(/(ים|ות)$/, '');
+        if (stem !== w && stem.length > 1 && (g[stem] || g[stem + 'ה'])) return g[stem] || g[stem + 'ה'];
+        return null;
+    };
+    for (let i = 0; i < words.length;) {
+        let matched = false;
+        for (let n = Math.min(3, words.length - i); n >= 2; n--) {   // longest phrase first
+            const phrase = words.slice(i, i + n).join(' ');
+            if (g[phrase]) { out.push(g[phrase]); i += n; matched = true; break; }
+        }
+        if (matched) continue;
+        const w = words[i++];
+        if (/^[a-z][a-z0-9-]*$/.test(w)) { out.push(w); continue; }   // already English
+        if (/^[\d.%]+$/.test(w)) continue;                            // fat % etc. — not useful for USDA
+        const t = lookup(w) || tzameretWordToEnglish(w);
+        if (t) out.push(t); else missing.push(w);
+    }
+    const seen = {};
+    const en = out.join(' ').split(' ').filter(function (w) { if (seen[w]) return false; seen[w] = true; return true; }).join(' ');
+    return { en: en, missing: missing };
+}
+
+// ---- Parsing (pure)
+function usdaUnit(u) {
+    const s = String(u || '').toLowerCase();
+    if (s === 'µg' || s === 'ug' || s === 'mcg') return 'ug';
+    return s;
+}
+
+function usdaConvert(value, from, to) {
+    if (from === to) return value;
+    const f = { 'g>mg': 1000, 'mg>g': 0.001, 'ug>mg': 0.001, 'ug>g': 0.000001, 'g>ug': 1e6, 'kj>kcal': 1 / 4.184 }[from + '>' + to];
+    return f === undefined ? null : value * f;
+}
+
+// Search results and food details use different shapes for nutrients.
+function usdaNutrientMap(food) {
+    const map = {};
+    (food.foodNutrients || []).forEach(function (n) {
+        const id = n.nutrient ? n.nutrient.id : n.nutrientId;
+        const val = n.nutrient ? n.amount : n.value;
+        const unit = n.nutrient ? n.nutrient.unitName : n.unitName;
+        if (id === undefined || typeof val !== 'number' || !isFinite(val) || val < 0) return;
+        if (!map[id]) map[id] = { value: val, unit: usdaUnit(unit) };
+    });
+    return map;
+}
+
+function usdaIsoDate(s) {
+    if (!s) return null;
+    const m = String(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) return m[3] + '-' + m[1].padStart(2, '0') + '-' + m[2].padStart(2, '0');
+    return /^\d{4}-\d{2}-\d{2}/.test(s) ? String(s).slice(0, 10) : null;
+}
+
+function usdaPortionHebrew(textEn) {
+    const m = String(textEn).trim().match(/^(\d+(?:\.\d+)?|\d+\/\d+)?\s*(.*)$/);
+    const amount = m[1] || '';
+    const he = USDA_PORTION_HE[m[2].toLowerCase()];
+    if (!he) return null;
+    return (amount && amount !== '1' ? amount + ' ' : '') + he;
+}
+
+function usdaPortions(food) {
+    const list = [];
+    const add = function (textEn, grams) {
+        grams = Number(grams);
+        textEn = String(textEn || '').replace(/\s+/g, ' ').trim();
+        if (!textEn || !(grams > 0) || grams > 5000) return;
+        if (list.some(function (p) { return p.labelEn === textEn && p.grams === round2(grams); })) return;
+        list.push({ key: 'p' + list.length, labelEn: textEn, labelHe: usdaPortionHebrew(textEn), grams: round2(grams) });
+    };
+    (food.foodPortions || []).slice().sort(function (a, b) { return (a.sequenceNumber || 0) - (b.sequenceNumber || 0); }).forEach(function (p) {
+        if (p.portionDescription && !/^\s*$/.test(p.portionDescription) && (!p.modifier || /^\d+$/.test(p.modifier))) { add(p.portionDescription, p.gramWeight); return; }
+        const unit = p.measureUnit && p.measureUnit.name && p.measureUnit.name !== 'undetermined' ? p.measureUnit.name : '';
+        const mod = p.modifier && !/^\d+$/.test(p.modifier) ? p.modifier : '';
+        add([p.amount === undefined || p.amount === null ? '' : String(p.amount), unit, mod].filter(Boolean).join(' '), p.gramWeight);
+    });
+    (food.foodMeasures || []).forEach(function (p) { add(p.disseminationText, p.gramWeight); });
+    const servUnit = String(food.servingSizeUnit || '').toLowerCase();
+    if (food.servingSize > 0 && ['g', 'grm', 'ml', 'mlt'].indexOf(servUnit) !== -1) {
+        add(food.householdServingFullText ? food.householdServingFullText + ' (serving)' : '1 serving', food.servingSize);
+    }
+    return list.slice(0, 8);
+}
+
+// Pure: a USDA food (search result or details) → our food record, values per 100 g in our units.
+function parseUsdaFood(food) {
+    if (!food || !food.fdcId) return null;
+    const nm = usdaNutrientMap(food);
+    const per = {};
+    let energySource = null;
+    Object.keys(USDA_NUTRIENTS).forEach(function (k) {
+        per[k] = null;
+        for (let i = 0; i < USDA_NUTRIENTS[k].length; i++) {
+            const id = USDA_NUTRIENTS[k][i], n = nm[id];
+            if (!n) continue;
+            const v = usdaConvert(n.value, n.unit, OUR_UNIT[k]);
+            if (v === null) continue;
+            per[k] = round2(v);
+            if (k === 'cal') energySource = USDA_ENERGY_SOURCE[id];
+            break;
+        }
+    });
+    const portions = usdaPortions(food);
+    const serving = String(food.servingSizeUnit || '').toLowerCase();
+    return {
+        fdcId: Number(food.fdcId),
+        dataType: food.dataType || '',
+        name: String(food.description || '').trim(),
+        brand: String(food.brandOwner || food.brandName || '').trim(),
+        gtin: food.gtinUpc ? normalizeBarcode(food.gtinUpc) : null,
+        publicationDate: usdaIsoDate(food.publicationDate || food.publishedDate),
+        energySource: energySource,
+        per: per,
+        portions: portions,
+        servingGrams: food.servingSize > 0 && ['g', 'grm', 'ml', 'mlt'].indexOf(serving) !== -1 ? round2(food.servingSize) : null,
+        householdServing: String(food.householdServingFullText || '').trim(),
+        complete: ['cal', 'pro', 'carb', 'fat'].every(function (k) { return per[k] !== null; })
+    };
+}
+
+// The audit block saved with every USDA ingredient.
+function usdaAudit(food, portion) {
+    return {
+        fdcId: food.fdcId, dataType: food.dataType, description: food.name, brand: food.brand || null, gtin: food.gtin || null,
+        publicationDate: food.publicationDate, energySource: food.energySource, per100: Object.assign({}, food.per),
+        portion: portion ? portion.labelEn : null
+    };
+}
+
+// ---- Barcode lookup in USDA Branded (US products)
+function gtinVariants(code) {
+    const core = code.replace(/^0+/, '');
+    const out = [code];
+    [12, 13, 14].forEach(function (len) { if (core.length <= len) { const v = core.padStart(len, '0'); if (out.indexOf(v) === -1) out.push(v); } });
+    return out;
+}
+
+async function fetchUsdaBarcode(code) {
+    const res = await usdaGet('foods/search', { query: gtinVariants(code).join(' OR '), dataType: 'Branded', pageSize: 10 });
+    if (res.status !== 'ok') return { status: res.status === 'not_found' ? 'not_found' : 'error' };
+    const core = code.replace(/^0+/, '');
+    const hits = (res.json.foods || []).filter(function (f) { return normalizeBarcode(f.gtinUpc).replace(/^0+/, '') === core; });
+    if (!hits.length) return { status: 'not_found' };
+    hits.sort(function (a, b) { return String(b.publishedDate || '').localeCompare(String(a.publishedDate || '')); });   // newest label
+    const food = parseUsdaFood(hits[0]);
+    if (!food) return { status: 'not_found' };
+    return {
+        status: 'found',
+        product: {
+            source: 'usda', barcode: code, name: food.name, brand: food.brand, quantityText: food.householdServing,
+            packageGrams: null, servingGrams: food.servingGrams, image: '', lastModified: food.publicationDate,
+            per: food.per, complete: food.complete && offValuesPlausible(food.per), usda: usdaAudit(food, null)
+        }
+    };
+}
+
+// Israeli barcodes (729…) are never in USDA, so Open Food Facts goes first for them; other
+// barcodes try USDA (manufacturer data) first. The first complete product wins.
+async function fetchBarcodeProduct(code) {
+    const israeli = /^0?729/.test(code);
+    const order = israeli ? [fetchOffProduct, fetchUsdaBarcode] : [fetchUsdaBarcode, fetchOffProduct];
+    let partial = null, notFound = false;
+    for (let i = 0; i < order.length; i++) {
+        const r = await order[i](code);
+        if (r.status === 'found' && r.product.complete) return r;
+        if (r.status === 'found' && !partial) partial = r;
+        if (r.status === 'not_found') notFound = true;
+    }
+    if (partial) return partial;
+    return { status: notFound ? 'not_found' : 'error' };
+}
+
+// ---- USDA search tab
+const usdaUi = { query: '', en: '', generic: null, branded: null, byId: {}, status: '', brandedStatus: '', seq: 0 };
+
+function renderUsdaRecent() {
+    const items = appState.usdaRecent || [];
+    $('usda-recent-wrap').classList.toggle('hidden', !items.length);
+    $('usda-recent').innerHTML = items.map(function (f) {
+        return '<button type="button" class="chip accent" dir="auto" onclick="addUsdaFood(' + f.fdcId + ')">+ ' + escapeHtml(shortName(f.name)) + '</button>';
+    }).join('');
+}
+
+function openUsdaWithQuery(q) {
+    switchSource('usda');
+    $('usda-search').value = q || '';
+    if (q) runUsdaSearch();
+}
+
+async function runUsdaSearch() {
+    const q = $('usda-search').value.trim();
+    $('usda-search').blur();
+    if (!q) return;
+    const t = translateQueryToEnglish(q);
+    usdaUi.query = q; usdaUi.en = t.en; usdaUi.generic = null; usdaUi.branded = null; usdaUi.status = ''; usdaUi.brandedStatus = '';
+    usdaUi.missing = t.missing;
+    if (!t.en) { usdaUi.status = 'untranslated'; renderUsdaResults(); return; }
+    if (navigator.onLine === false) { usdaUi.status = 'offline'; renderUsdaResults(); return; }
+    const seq = ++usdaUi.seq;
+    usdaUi.status = 'loading';
+    renderUsdaResults();
+    const res = await usdaGet('foods/search', { query: t.en, dataType: USDA_GENERIC_TYPES.join(','), pageSize: 25 });
+    if (seq !== usdaUi.seq) return;
+    usdaUi.status = res.status === 'ok' ? 'done' : res.status;
+    usdaUi.generic = res.status === 'ok' ? (res.json.foods || []) : null;
+    (usdaUi.generic || []).forEach(function (f) { usdaUi.byId[f.fdcId] = f; });
+    renderUsdaResults();
+}
+
+async function loadUsdaBranded() {
+    if (!usdaUi.en) return;
+    const seq = usdaUi.seq;
+    usdaUi.brandedStatus = 'loading';
+    renderUsdaResults();
+    const res = await usdaGet('foods/search', { query: usdaUi.en, dataType: 'Branded', pageSize: 25 });
+    if (seq !== usdaUi.seq) return;
+    usdaUi.brandedStatus = res.status === 'ok' ? 'done' : res.status;
+    usdaUi.branded = res.status === 'ok' ? (res.json.foods || []) : null;
+    (usdaUi.branded || []).forEach(function (f) { usdaUi.byId[f.fdcId] = f; });
+    renderUsdaResults();
+}
+
+function usdaResultRows(foods, blind) {
+    return foods.map(function (raw) {
+        const f = parseUsdaFood(raw);
+        if (!f) return '';
+        const meta = ['<bdi>' + escapeHtml(USDA_TYPE_LABELS[f.dataType] || f.dataType) + '</bdi>'];
+        if (f.brand) meta.push('<bdi>' + escapeHtml(f.brand) + '</bdi>');
+        if (!blind) meta.push(f.per.cal === null ? 'קלוריות לא צוינו' : fmt0(f.per.cal) + ' קק״ל · ' + fmt1(f.per.pro) + ' ג׳ חלבון ל-100 ג׳');
+        return '<button type="button" class="result" onclick="addUsdaFood(' + f.fdcId + ')">' +
+            '<span class="rn"><b dir="ltr" class="en-name">' + escapeHtml(f.name) + '</b><span>' + meta.join(' · ') + '</span></span><span class="add">+</span></button>';
+    }).join('');
+}
+
+function renderUsdaResults() {
+    const box = $('usda-results');
+    const note = $('usda-query-note');
+    const s = usdaUi.status;
+    note.innerHTML = usdaUi.en
+        ? 'חיפוש באנגלית: <bdi dir="ltr"><b>' + escapeHtml(usdaUi.en) + '</b></bdi>' +
+          (usdaUi.missing && usdaUi.missing.length ? ' · לא תורגם: ' + escapeHtml(usdaUi.missing.join(', ')) + ' (אפשר לכתוב באנגלית)' : '')
+        : '';
+    if (!s) { box.innerHTML = ''; return; }
+    if (s === 'untranslated') {
+        box.innerHTML = '<div class="results"><div class="results-empty">לא הצלחנו לתרגם את החיפוש לאנגלית.<br>נסו לכתוב את שם המזון באנגלית (למשל: oatmeal, cottage cheese).</div></div>';
+        return;
+    }
+    if (s === 'loading') { box.innerHTML = '<div class="scan-loading"><span class="spinner" aria-hidden="true"></span>מחפש במאגר USDA…</div>'; return; }
+    if (s !== 'done') { box.innerHTML = '<div class="note info" style="margin:0;">' + (USDA_NOTES[s] || USDA_NOTES.error) + '</div>'; return; }
+    const blind = isRtBlinded();
+    let html = usdaUi.generic.length
+        ? '<div class="kicker">מזונות כלליים (Foundation · SR Legacy · FNDDS)</div><div class="results">' + usdaResultRows(usdaUi.generic, blind) + '</div>'
+        : '<div class="results"><div class="results-empty">לא נמצאו מזונות כלליים ב-USDA. נסו מילה אחרת באנגלית.</div></div>';
+    const bs = usdaUi.brandedStatus;
+    if (!bs) html += '<button type="button" class="btn block" onclick="loadUsdaBranded()">הצגת מוצרים ממותגים מארה״ב (Branded)</button>';
+    else if (bs === 'loading') html += '<div class="scan-loading"><span class="spinner" aria-hidden="true"></span>מחפש מוצרים ממותגים…</div>';
+    else if (bs !== 'done') html += '<div class="note info" style="margin:0;">' + (USDA_NOTES[bs] || USDA_NOTES.error) + '</div>';
+    else html += usdaUi.branded.length
+        ? '<div class="kicker">מוצרים ממותגים מארה״ב</div><div class="results">' + usdaResultRows(usdaUi.branded, blind) + '</div>'
+        : '<div class="results"><div class="results-empty">לא נמצאו מוצרים ממותגים.</div></div>';
+    html += '<div class="or-line">מוצר ארוז? <button type="button" class="link-btn" onclick="openScanner()">סריקת ברקוד</button></div>';
+    box.innerHTML = html;
+}
+
+function rememberUsdaFood(food) {
+    appState.usdaRecent = [food].concat((appState.usdaRecent || []).filter(function (f) { return f.fdcId !== food.fdcId; })).slice(0, USDA_RECENT_MAX);
+    savePersistedState();
+}
+
+let usdaDetailSeq = 0;
+async function addUsdaFood(fdcId) {
+    fdcId = Number(fdcId);
+    let food = (appState.usdaRecent || []).find(function (f) { return f.fdcId === fdcId; }) || null;
+    const raw = usdaUi.byId[fdcId];
+    if (!food && raw && raw.dataType === 'Branded') food = parseUsdaFood(raw);   // search result already has everything
+    if (!food) {
+        if (navigator.onLine === false) { showToast(USDA_NOTES.offline, 'error'); return; }
+        const seq = ++usdaDetailSeq;
+        openInfoSheet('טוען את פרטי המזון…', '<div class="scan-loading"><span class="spinner" aria-hidden="true"></span>טוען מנות וערכים מ-USDA…</div>');
+        const res = await usdaGet('food/' + fdcId);
+        if (seq !== usdaDetailSeq || $('info-sheet-root').classList.contains('hidden')) return;   // cancelled
+        closeInfoSheet();
+        food = res.status === 'ok' ? parseUsdaFood(res.json) : null;
+        if (!food) { showToast(USDA_NOTES[res.status] || USDA_NOTES.error, 'error'); return; }
+    }
+    rememberUsdaFood(food);
+    appState.activeIngredients.push({
+        uid: newId('ing'), kind: 'usda', source: 'usda', food: food,
+        portionKey: food.portions.length ? null : 'g', quantity: food.portions.length ? 1 : 100
+    });
+    switchSource('tz');
+    afterIngredientAdded(food.name);
+}
+
+function usdaPortionList(food) { return food.portions.concat([{ key: 'g', labelEn: 'g', labelHe: 'גרם', grams: 1 }]); }
+
+// Hebrew is looked up when shown, so foods cached on the phone pick up newer translations.
+function usdaPortionName(p) { return p.key === 'g' ? 'גרם' : (usdaPortionHebrew(p.labelEn) || p.labelEn); }
+
+function usdaPortionChipLabel(p) {
+    if (p.key === 'g') return 'גרם';
+    return usdaPortionName(p) + ' · ' + fmt0(p.grams) + ' ג׳';
+}
+
+function updateUsdaPortion(uid, key) {
+    const item = appState.activeIngredients.find(function (i) { return i.uid === uid; });
+    if (!item || item.kind !== 'usda') return;
+    const first = item.portionKey === null;
+    item.portionKey = key;
+    if (first) item.quantity = key === 'g' ? 100 : 1;
+    else if (key === 'g' && item.quantity < 10) item.quantity = 100;
+    else if (key !== 'g' && item.quantity >= 20) item.quantity = 1;
+    renderSelectedIngredients();
+}
+
 // ---- Step 3
 function setFinishedState(isFinished) {
     appState.finishedFood = isFinished;
@@ -1547,16 +2277,22 @@ function handlePhotoSelect(e) {
     const reader = new FileReader();
     reader.onload = function (ev) {
         resizeImage(ev.target.result, 1280, 0.8).then(function (url) {
-            appState.currentPhotoDataUrl = url;
-            $('photo-preview-img').src = url;
-            $('photo-preview-box').classList.remove('hidden');
-            $('photo-upload-text').textContent = 'החלפת תמונה';
+            showSelectedPhoto(url);
+            appState.photoChanged = true;
         }).catch(function () { showToast('לא ניתן לקרוא את התמונה', 'error'); });
     };
     reader.readAsDataURL(file);
 }
 
+function showSelectedPhoto(url) {
+    appState.currentPhotoDataUrl = url;
+    $('photo-preview-img').src = url;
+    $('photo-preview-box').classList.remove('hidden');
+    $('photo-upload-text').textContent = 'החלפת תמונה';
+}
+
 function clearSelectedPhoto() {
+    if (appState.currentPhotoDataUrl) appState.photoChanged = true;
     appState.currentPhotoDataUrl = null;
     $('meal-photo-input').value = '';
     $('photo-preview-box').classList.add('hidden');
@@ -1585,14 +2321,31 @@ function computeIngredient(item) {
             unitGrams: unitG, quantity: item.amount, grams: grams,
             labelBasis: item.basis, labelValues: item.per,
             barcode: item.barcode || null, offPer100: item.offPer100 || null, offLastModified: item.offLastModified || null,
-            values: values, missing: missing
+            usda: item.usda || null, labelOcr: item.labelOcr || null, values: values, missing: missing
+        };
+    }
+    if (item.kind === 'usda') {
+        const food = item.food;
+        const portion = item.portionKey === null ? null : usdaPortionList(food).find(function (p) { return p.key === item.portionKey; }) || usdaPortionList(food).slice(-1)[0];
+        const grams = portion ? item.quantity * portion.grams : null;
+        const values = {}, missing = [];
+        NUT_KEYS.forEach(function (k) {
+            const v = food.per[k];
+            if (v === null || v === undefined || grams === null) { values[k] = null; if (grams !== null && CORE_KEYS.indexOf(k) !== -1) missing.push(k); }
+            else values[k] = v * grams / 100;
+        });
+        return {
+            source: 'usda', code: null, sml: null, name: food.name, pending: !portion,
+            unitName: portion ? usdaPortionName(portion) : '',
+            unitGrams: portion ? portion.grams : null, quantity: item.quantity, grams: grams,
+            per100: food.per, usda: usdaAudit(food, portion), values: values, missing: missing
         };
     }
     const f = FoodDB.byCode[item.code];
     if (!f) return null;
     if (item.unitCode === null) {   // portion not chosen yet
         const blank = {}; NUT_KEYS.forEach(function (k) { blank[k] = null; });
-        return { source: 'tzameret', code: f.code, sml: f.sml, name: f.name, unitName: '', unitGrams: null, quantity: item.quantity, grams: null, per100: f.n, values: blank, missing: [] };
+        return { source: 'tzameret', code: f.code, sml: f.sml, name: f.name, pending: true, unitName: '', unitGrams: null, quantity: item.quantity, grams: null, per100: f.n, values: blank, missing: [] };
     }
     const unit = unitsForFood(f).find(function (u) { return u[0] === item.unitCode; }) || [GRAM_UNIT, 1];
     const grams = item.quantity * unit[1];
@@ -1603,7 +2356,7 @@ function computeIngredient(item) {
         else values[k] = v * grams / 100;
     });
     return {
-        source: 'tzameret', code: f.code, sml: f.sml, name: f.name,
+        source: 'tzameret', code: f.code, sml: f.sml, name: f.name, unitCode: unit[0],
         unitName: unitName(unit[0]), unitGrams: unit[1], quantity: item.quantity,
         grams: grams, per100: f.n, values: values, missing: missing
     };
@@ -1623,7 +2376,7 @@ function buildMeal(d) {
 
     d.ingredients.forEach(function (item) {
         const rec = computeIngredient(item);
-        if (!rec || rec.grams === null && rec.source === 'tzameret') return;
+        if (!rec || rec.pending) return;
         const netValues = {};
         NUT_KEYS.forEach(function (k) {
             netValues[k] = rec.values[k] === null ? null : round2(rec.values[k] * ratio);
@@ -1632,10 +2385,11 @@ function buildMeal(d) {
         });
         ingredients.push({
             source: rec.source, tzameretCode: rec.code, smlmitzrach: rec.sml, name: rec.name,
-            quantity: rec.quantity, unitName: rec.unitName, unitGrams: rec.unitGrams,
+            quantity: rec.quantity, unitName: rec.unitName, unitGrams: rec.unitGrams, unitCode: rec.unitCode || null,
             grams: rec.grams === null ? null : round2(rec.grams),
             per100: rec.per100 || null, labelBasis: rec.labelBasis || null, labelValues: rec.labelValues || null,
             barcode: rec.barcode || null, offPer100: rec.offPer100 || null, offLastModified: rec.offLastModified || null,
+            usda: rec.usda || null, labelOcr: rec.labelOcr || null,
             gross: roundObj(rec.values), net: netValues
         });
     });
@@ -1678,7 +2432,7 @@ function handleAddMeal() {
         leftoverPct: appState.leftoverPct,
         participantCode: appState.participantCode,
         group: appState.group,
-        date: appState.selectedDate,
+        date: appState.draft.date || appState.selectedDate,
         type: appState.draft.type,
         time: appState.draft.time,
         desc: appState.draft.desc,
@@ -1686,15 +2440,103 @@ function handleAddMeal() {
     });
     if (!meal) { showToast('לא נבחרו רכיבים', 'error'); return; }
 
-    appState.meals.push(meal);
+    const editing = appState.editingMealId;
+    if (editing) {
+        const idx = appState.meals.findIndex(function (m) { return m.id === editing; });
+        if (idx === -1) { showToast('הארוחה לא נמצאה ביומן', 'error'); return; }
+        appState.meals[idx] = applyMealEdit(appState.meals[idx], meal, appState.photoChanged);
+    } else {
+        appState.meals.push(meal);
+    }
     savePersistedState();
     appState.activeIngredients = [];
     appState.draft = { type: '', time: '', desc: '' };
     appState.currentPhotoDataUrl = null;
+    appState.editingMealId = null;
     hideMealSheet();
     renderDiary();
-    showToast('הארוחה נשמרה ✓', 'success');
+    showToast(editing ? 'השינויים נשמרו ✓' : 'הארוחה נשמרה ✓', 'success');
     syncNow(false);
+}
+
+// =============================================================================
+// 9d. EDITING A SAVED MEAL
+// =============================================================================
+// An edit keeps the meal's id, date and first entry time, so the cloud row is replaced
+// (the server copies the previous version to the "Edits" sheet first). editCount / editedAt
+// tell the research team which meals were changed and when.
+
+// Pure: previous saved meal + newly built meal → the edited meal.
+function applyMealEdit(old, built, photoChanged) {
+    const nowIso = built.updatedAt;
+    const m = Object.assign({}, built, {
+        id: old.id,
+        participantCode: old.participantCode,
+        group: old.group,
+        enteredAt: old.enteredAt,
+        updatedAt: nowIso,
+        editedAt: nowIso,
+        editCount: (old.editCount || 0) + 1,
+        syncStatus: 'pending'
+    });
+    if (photoChanged) {
+        m.photoUploaded = false;
+        m.photoRemoved = !built.photo;
+    } else {
+        m.photo = old.photo || null;
+        m.photoUploaded = !!old.photoUploaded;
+        m.photoRemoved = false;
+    }
+    return m;
+}
+
+// Rebuilds the form's ingredient list from a saved meal, so the participant edits what they entered.
+function mealToActiveIngredients(meal) {
+    return (meal.ingredients || []).map(function (ing) {
+        if (ing.source === 'tzameret') {
+            const f = FoodDB.byCode[ing.tzameretCode];
+            if (f) {
+                const units = unitsForFood(f);
+                let u = ing.unitCode ? units.find(function (x) { return x[0] === ing.unitCode; }) : null;
+                if (!u) u = units.find(function (x) { return unitName(x[0]) === ing.unitName && Math.abs(x[1] - ing.unitGrams) < 0.01; });
+                if (u) return { uid: newId('ing'), kind: 'tz', code: f.code, unitCode: u[0], quantity: ing.quantity };
+                return { uid: newId('ing'), kind: 'tz', code: f.code, unitCode: GRAM_UNIT, quantity: round2(ing.grams) };
+            }
+            // Food no longer in this version of Tzameret: keep the values that were used.
+            return { uid: newId('ing'), kind: 'label', name: ing.name, basis: '100g', per: Object.assign({}, ing.per100), amount: round2(ing.grams), badge: 'צמרת', source: 'tzameret_archived' };
+        }
+        if (ing.source === 'usda' && ing.usda) {
+            const u = ing.usda;
+            let food = (appState.usdaRecent || []).find(function (f) { return f.fdcId === u.fdcId; });
+            food = food ? JSON.parse(JSON.stringify(food)) : {
+                fdcId: u.fdcId, dataType: u.dataType, name: ing.name, brand: u.brand || '', gtin: u.gtin || null,
+                publicationDate: u.publicationDate, energySource: u.energySource, per: Object.assign({}, u.per100),
+                portions: [], servingGrams: null, householdServing: '', complete: true
+            };
+            let key = 'g';
+            if (u.portion && ing.unitGrams > 1) {
+                let p = food.portions.find(function (x) { return x.labelEn === u.portion && Math.abs(x.grams - ing.unitGrams) < 0.01; });
+                if (!p) { p = { key: 'p' + food.portions.length, labelEn: u.portion, grams: ing.unitGrams }; food.portions.push(p); }
+                key = p.key;
+            }
+            return { uid: newId('ing'), kind: 'usda', source: 'usda', food: food, portionKey: key, quantity: ing.quantity };
+        }
+        const item = {
+            uid: newId('ing'), kind: 'label', name: ing.name, basis: ing.labelBasis || '100g', per: Object.assign({}, ing.labelValues || ing.per100 || {}),
+            amount: ing.quantity, badge: ing.barcode ? 'ברקוד' : 'תווית', source: ing.source || 'label', barcode: ing.barcode || null,
+            offPer100: ing.offPer100 || null, offLastModified: ing.offLastModified || null, usda: ing.usda || null,
+            labelOcr: ing.labelOcr || null
+        };
+        if (item.basis === '100g' && ing.unitGrams > 1) { item.unitGrams = ing.unitGrams; item.unitLabel = ing.unitName; }
+        return item;
+    });
+}
+
+function editMeal(mealId) {
+    const m = appState.meals.find(function (x) { return x.id === mealId && !x.deleted; });
+    if (!m || !FoodDB.loaded) return;
+    $('info-sheet-root').classList.add('hidden');   // its back-step is taken over by the meal form
+    openMealSheet(m);
 }
 
 function deleteMeal(mealId) {
@@ -1769,7 +2611,8 @@ async function syncNow(manual) {
             const res = await apiCall('upsertMeal', {
                 participantCode: appState.participantCode,
                 meal: mealPayload(m),
-                photoBase64: sendPhoto ? m.photo.split(',')[1] : null
+                photoBase64: sendPhoto ? m.photo.split(',')[1] : null,
+                removePhoto: !!m.photoRemoved && !m.deleted
             });
             if (!res.ok) {
                 if (PERMANENT_SYNC_ERRORS.indexOf(res.error) !== -1) {
@@ -1884,7 +2727,8 @@ function buildExportRows() {
                 const r = {
                     'קוד נחקר': m.participantCode, 'מזהה ארוחה': m.id, 'תאריך': m.date, 'שעת אכילה': m.time,
                     'מס׳ רכיב': idx + 1, 'מקור נתונים': SOURCE_LABELS[ing.source] || ing.source,
-                    'קוד צמרת': ing.tzameretCode || '', 'סמל מצרך': ing.smlmitzrach || '', 'ברקוד': ing.barcode || '', 'שם מזון': ing.name,
+                    'קוד צמרת': ing.tzameretCode || '', 'סמל מצרך': ing.smlmitzrach || '', 'ברקוד': ing.barcode || '',
+                    'USDA FDC ID': ing.usda ? ing.usda.fdcId : '', 'USDA סוג נתונים': ing.usda ? ing.usda.dataType : '', 'שם מזון': ing.name,
                     'כמות': ing.quantity, 'יחידה': ing.unitName, 'משקל יחידה (גרם)': ing.unitGrams === null ? '' : ing.unitGrams,
                     'משקל כולל (גרם)': ing.grams === null ? '' : ing.grams, 'אחוז שאריות (%)': m.leftoverPct || 0
                 };
@@ -1909,6 +2753,7 @@ function buildExportRows() {
         { 'שדה': 'תאריך עדכון המאגר', 'ערך': FoodDB.meta ? FoodDB.meta.dataLastUpdated : '' },
         { 'שדה': 'קישור למאגר', 'ערך': 'https://data.gov.il/dataset/nutrition-database' },
         { 'שדה': 'מוצרים ארוזים שנסרקו', 'ערך': 'Open Food Facts (openfoodfacts.org, ODbL) — הנחקר אישר או תיקן את הערכים מול התווית' },
+        { 'שדה': 'USDA FoodData Central', 'ערך': 'fdc.nal.usda.gov (נחלת הכלל) — מקור נפרד מצמרת; לכל רכיב נשמרו FDC ID, סוג הנתונים ותאריך הפרסום' },
         { 'שדה': 'ערכים ל-', 'ערך': '100 גרם חלק אכיל; נטו = אחרי ניכוי שאריות בצלחת' },
         { 'שדה': 'ערך ריק', 'ערך': 'ערך חסר במאגר (לא אפס)' },
         { 'שדה': 'גרסת יישום', 'ערך': APP_VERSION },

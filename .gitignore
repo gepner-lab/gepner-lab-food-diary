@@ -1,0 +1,7 @@
+.claude/
+.DS_Store
+archive/
+mocks/*.png
+tests/
+mocks/
+README.md

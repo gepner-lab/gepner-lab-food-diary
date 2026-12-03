@@ -7,13 +7,13 @@
  * Drive layout created by this script:
  *   <Root folder>/
  *     <PARTICIPANT_CODE>/
- *       FoodDiary_<CODE>   (spreadsheet: Meals, Ingredients)
+ *       FoodDiary_<CODE>   (spreadsheet: Meals, Ingredients, Edits)
  *       photos/<date>_<time>_<mealId>.jpg
  *
  * Control spreadsheet (the one this script is bound to):
  *   Participants : code | group | active | notes | registered_at | last_sync_at | folder_url
  *   SyncLog      : time | action | code | detail
- *   All_Meals / All_Ingredients / Daily_Summary : built by "Build combined dataset"
+ *   All_Meals / All_Ingredients / All_Edits / Daily_Summary : built by "Build combined dataset"
  */
 
 const MEAL_HEADERS = [
@@ -30,10 +30,16 @@ const ING_HEADERS = [
   'kcal', 'protein_g', 'carb_g', 'fat_g', 'calcium_mg', 'sodium_mg',
   'fiber_g', 'sugar_g', 'satfat_g', 'iron_mg', 'cholesterol_mg', 'deleted',
   // 2.4.0: packaged products scanned by barcode (added at the end so older rows stay aligned)
-  'barcode', 'barcode_db_values'
+  'barcode', 'barcode_db_values',
+  // 2.5.0: USDA FoodData Central (a separate source from Tzameret)
+  'usda_fdc_id', 'usda_data_type', 'usda_db_values',
+  // 2.7.0: values read from a photo of the nutrition label (Google Drive OCR), then checked by the participant
+  'label_photo_ocr'
 ];
 const ING_DELETED = ING_HEADERS.indexOf('deleted');
 const NUT_KEYS = ['cal', 'pro', 'carb', 'fat', 'calc', 'sod', 'fiber', 'sugar', 'satfat', 'iron', 'chol'];
+// 2.6.0: when a participant edits a meal, the version it replaces is kept here (one row per edit).
+const EDIT_HEADERS = ['meal_id', 'participant_code', 'replaced_at', 'previous_updated_at', 'new_updated_at', 'edit_count', 'previous_raw_json'];
 const PARTICIPANT_HEADERS = ['code', 'group', 'active', 'notes', 'registered_at', 'last_sync_at', 'folder_url'];
 const VALID_GROUPS = ['CR', 'TRE', 'RT'];
 
@@ -72,7 +78,7 @@ function setup() {
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('יומן אכילה')
-    .addItem('Build combined dataset (All_Meals / All_Ingredients / Daily_Summary)', 'buildCombinedDataset')
+    .addItem('Build combined dataset (All_Meals / All_Ingredients / All_Edits / Daily_Summary)', 'buildCombinedDataset')
     .addItem('Show STUDY_KEY and data folder', 'showSettings')
     .addToUi();
 }
@@ -103,6 +109,17 @@ function doPost(e) {
   }
   const code = String(req.participantCode || '').trim().toUpperCase();
   if (!/^[A-Z0-9_-]{2,40}$/.test(code)) return json_({ ok: false, error: 'bad_code_format' });
+
+  // Reading a label photo takes several seconds, so it runs without holding the script lock
+  // (other participants' uploads are not blocked while Google reads the photo).
+  if (req.action === 'readLabel') {
+    try {
+      return json_(readLabel_(code, req));
+    } catch (err) {
+      log_('error', code, String(err && err.stack || err));
+      return json_({ ok: false, error: 'server_error' });
+    }
+  }
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) return json_({ ok: false, error: 'busy' });
@@ -175,6 +192,8 @@ function upsertMeal_(participant, req) {
   const mealsSheet = files.ss.getSheetByName('Meals');
   const rowIdx = findRowById_(mealsSheet, meal.id);
   if (rowIdx > 0) photoUrl = mealsSheet.getRange(rowIdx, MEAL_HEADERS.indexOf('photo_url') + 1).getValue();
+  if (rowIdx > 0) keepEditedVersion_(files.ss, mealsSheet, rowIdx, meal, participant.code, now);
+  if (req.removePhoto && !req.photoBase64) photoUrl = '';   // the photo file stays in Drive for audit
   if (req.photoBase64) {
     const name = [meal.date, String(meal.time).replace(':', ''), meal.id].join('_') + '.jpg';
     const existing = files.photos.getFilesByName(name);
@@ -207,7 +226,19 @@ function upsertMeal_(participant, req) {
     ].concat(NUT_KEYS.map(function (k) { return numOrBlank_(net[k]); })).concat([
       meal.deleted === true,
       ing.barcode ? "'" + ing.barcode : '',   // as text, so leading zeros survive
-      ing.offPer100 ? JSON.stringify({ source: 'openfoodfacts', per100: ing.offPer100, last_modified: ing.offLastModified || null }) : ''
+      ing.offPer100 ? JSON.stringify({ source: 'openfoodfacts', per100: ing.offPer100, last_modified: ing.offLastModified || null }) : '',
+      ing.usda ? ing.usda.fdcId : '',
+      ing.usda ? ing.usda.dataType || '' : '',
+      ing.usda ? JSON.stringify({
+        source: 'usda_fdc', description: ing.usda.description || '', brand: ing.usda.brand || null, gtin: ing.usda.gtin || null,
+        publication_date: ing.usda.publicationDate || null, energy_source: ing.usda.energySource || null,
+        portion: ing.usda.portion || null, per100: ing.usda.per100 || null
+      }) : '',
+      ing.labelOcr ? JSON.stringify({
+        method: ing.labelOcr.method || 'google_drive_ocr', photo_url: ing.labelOcr.photoUrl || null,
+        read_at: ing.labelOcr.readAt || null, values_read: ing.labelOcr.read || null,
+        edited_fields: ing.labelOcr.edited || [], calories_consistent: ing.labelOcr.atwaterOk === true
+      }) : ''
     ]);
   });
   if (ingRows.length) {
@@ -220,13 +251,102 @@ function upsertMeal_(participant, req) {
 }
 
 // ---------------------------------------------------------------------------
+// 2.7.0: nutrition label photo → text (free Google Drive OCR)
+// ---------------------------------------------------------------------------
+// The photo is kept in the participant's "label_photos" folder so the team can check the values.
+// The text is turned into numbers in the app (parseNutritionLabelText), where the participant
+// checks them against the package before the product is added.
+const OCR_LIMIT = 30;                // label photos per participant per 6 hours (Google's cache keeps counts at most 6 h)
+const OCR_MAX_BASE64 = 8000000;      // ~6 MB image; the app sends ~0.5–1 MB
+
+function readLabel_(code, req) {
+  const participant = findParticipant_(code);
+  if (!participant) return { ok: false, error: 'unknown_code' };
+  if (participant.active === false) return { ok: false, error: 'inactive_code' };
+  const b64 = String(req.imageBase64 || '');
+  if (!b64 || b64.length > OCR_MAX_BASE64) return { ok: false, error: 'bad_image' };
+  if (!takeOcrQuota_(code)) return { ok: false, error: 'ocr_limit' };
+
+  const bytes = Utilities.base64Decode(b64);
+  const barcode = String(req.barcode || '').replace(/\D/g, '').slice(0, 18);
+  const name = 'label_' + Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'yyyyMMdd_HHmmss') + (barcode ? '_' + barcode : '') + '.jpg';
+
+  let photo = null;
+  const lock = LockService.getScriptLock();
+  if (lock.tryLock(20000)) {        // short lock: only for creating folders/files
+    try {
+      const files = ensureParticipantFiles_(participant);
+      photo = firstOrCreateFolder_(files.folder, 'label_photos').createFile(Utilities.newBlob(bytes, 'image/jpeg', name));
+    } finally {
+      lock.releaseLock();
+    }
+  }
+  const photoInfo = { photoUrl: photo ? photo.getUrl() : '', photoFileId: photo ? photo.getId() : '' };
+
+  let text;
+  try {
+    text = ocrImage_(bytes, name);
+  } catch (err) {
+    log_('ocr_error', code, String(err && err.message || err));
+    return Object.assign({ ok: false, error: 'ocr_failed' }, photoInfo);
+  }
+  log_('read_label', code, name + ' chars=' + text.length);
+  return Object.assign({ ok: true, text: text.slice(0, 20000) }, photoInfo);
+}
+
+function takeOcrQuota_(code) {
+  const cache = CacheService.getScriptCache();
+  const key = 'ocr_' + code;
+  const used = Number(cache.get(key) || 0);
+  if (used >= OCR_LIMIT) return false;
+  cache.put(key, String(used + 1), 21600);   // 6 hours, the longest Google keeps a cache entry
+  return true;
+}
+
+// Uploads the image to Drive as a Google Doc (Drive runs OCR on conversion), reads the text,
+// then deletes the temporary Doc. Free; uses the script owner's Drive quota for a few seconds.
+function ocrImage_(bytes, name) {
+  const auth = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
+  const boundary = 'fdlabel' + new Date().getTime();
+  const meta = JSON.stringify({ name: 'ocr-temp-' + name, mimeType: 'application/vnd.google-apps.document' });
+  const head = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + meta +
+    '\r\n--' + boundary + '\r\nContent-Type: image/jpeg\r\n\r\n';
+  const tail = '\r\n--' + boundary + '--';
+  const payload = Utilities.newBlob(head).getBytes().concat(bytes).concat(Utilities.newBlob(tail).getBytes());
+  const up = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&ocrLanguage=he&fields=id', {
+    method: 'post', contentType: 'multipart/related; boundary=' + boundary, payload: payload,
+    headers: auth, muteHttpExceptions: true
+  });
+  if (up.getResponseCode() !== 200) throw new Error('upload ' + up.getResponseCode() + ' ' + up.getContentText().slice(0, 300));
+  const id = JSON.parse(up.getContentText()).id;
+  try {
+    const ex = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + id + '/export?mimeType=text%2Fplain', {
+      headers: auth, muteHttpExceptions: true
+    });
+    if (ex.getResponseCode() !== 200) throw new Error('export ' + ex.getResponseCode());
+    return ex.getContentText('UTF-8').replace(/^﻿/, '');
+  } finally {
+    UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + id, { method: 'delete', headers: auth, muteHttpExceptions: true });
+  }
+}
+
+// Run once from the editor after pasting this version (select "authorizeLabelReading" → Run):
+// Google asks the owner to allow the script to contact Google Drive's OCR. Participants never see this.
+function authorizeLabelReading() {
+  const res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true
+  });
+  Logger.log('Label reading ' + (res.getResponseCode() === 200 ? 'is ready.' : 'failed: ' + res.getContentText()));
+}
+
+// ---------------------------------------------------------------------------
 // Combined dataset for analysis (run from the spreadsheet menu)
 // ---------------------------------------------------------------------------
 function buildCombinedDataset() {
   const control = controlSheet_();
   const pSheet = control.getSheetByName('Participants');
   const pVals = pSheet.getLastRow() > 1 ? pSheet.getRange(2, 1, pSheet.getLastRow() - 1, PARTICIPANT_HEADERS.length).getValues() : [];
-  const allMeals = [], allIngs = [];
+  const allMeals = [], allIngs = [], allEdits = [];
 
   pVals.forEach(function (r) {
     const code = String(r[0]).trim().toUpperCase();
@@ -244,10 +364,15 @@ function buildCombinedDataset() {
         if (row[ING_DELETED] !== true) allIngs.push(withoutCol_(row, ING_DELETED));
       });
     }
+    const e = ss.getSheetByName('Edits');
+    if (e && e.getLastRow() > 1) {
+      e.getRange(2, 1, e.getLastRow() - 1, EDIT_HEADERS.length).getValues().forEach(function (row) { allEdits.push(row); });
+    }
   });
 
   writeTable_(control, 'All_Meals', MEAL_HEADERS.slice(0, -1), allMeals);
   writeTable_(control, 'All_Ingredients', withoutCol_(ING_HEADERS, ING_DELETED), allIngs);
+  writeTable_(control, 'All_Edits', EDIT_HEADERS, allEdits);
 
   // Daily summary per participant/date, incl. the TRE 8-hour window check.
   const H = function (name) { return MEAL_HEADERS.indexOf(name); };
@@ -379,6 +504,17 @@ function writeTable_(ss, name, headers, rows) {
   sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
   if (rows.length) sh.getRange(2, 1, rows.length, headers.length).setValues(rows);
   sh.setFrozenRows(1);
+}
+
+// An edit (same meal id, newer updated_at, not a deletion) first copies the row it replaces to "Edits".
+// Re-sending the same version (a retry) or deleting a meal adds nothing.
+function keepEditedVersion_(ss, mealsSheet, rowIdx, meal, code, now) {
+  if (meal.deleted === true || !meal.editCount) return;
+  const old = mealsSheet.getRange(rowIdx, 1, 1, MEAL_HEADERS.length).getValues()[0];
+  const prevUpdated = old[MEAL_HEADERS.indexOf('updated_at')];
+  if (String(prevUpdated) === String(meal.updatedAt || '')) return;
+  const edits = getOrCreateSheet_(ss, 'Edits', EDIT_HEADERS);
+  edits.appendRow([meal.id, code, now, prevUpdated, meal.updatedAt || '', meal.editCount, old[MEAL_HEADERS.indexOf('raw_json')]]);
 }
 
 // Older participant sheets get the newer column names added to their header row.

@@ -402,3 +402,14 @@ input[type="time"]::-webkit-date-and-time-value, input[type="date"]::-webkit-dat
 .scan-foot { padding: var(--s4) var(--s4) calc(var(--sab) + var(--s5)); }
 .scan-foot button { width: 100%; height: 50px; border-radius: var(--r-xl); background: rgba(255,255,255,.16); color: #fff; font-weight: 600; font-size: 15px; }
 .src.off { background: var(--warn-wash); color: var(--warn); }
+
+/* USDA source (2.5.0) */
+.usda-row { display: flex; gap: var(--s2, 8px); align-items: stretch; }
+.usda-row .btn { flex: none; }
+.result .rn b.en-name { text-align: left; unicode-bidi: plaintext; }
+.src.usda { background: var(--info-wash); color: var(--info); }
+
+/* 2.7.0: label photo reading */
+.note.warn { background: var(--warn-wash); border-color: var(--warn-line); color: var(--warn); }
+.note.ok { background: var(--ok-wash); border-color: var(--ok-line); color: var(--ok); }
+.input.ocr-filled { background: var(--ok-wash); border-color: var(--ok-line); }

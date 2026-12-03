@@ -176,8 +176,9 @@
                 <div id="selected-ings" style="display:flex; flex-direction:column; gap:10px;"></div>
 
                 <div class="seg" id="source-seg">
-                    <button type="button" data-src="tz" class="on">חיפוש במאגר</button>
-                    <button type="button" data-src="label">מתווית אריזה</button>
+                    <button type="button" data-src="tz" class="on">מאגר צמרת</button>
+                    <button type="button" data-src="usda">מאגר USDA</button>
+                    <button type="button" data-src="label">תווית אריזה</button>
                 </div>
 
                 <div id="src-tz" style="display:flex; flex-direction:column; gap:10px;">
@@ -187,6 +188,23 @@
                     </div>
                     <div id="search-results"></div>
                     <div class="tiny muted" id="search-hint">חפש/י כל רכיב בנפרד (למשל: "קוטג׳ 5", "לחם מלא", "מלפפון").</div>
+                </div>
+
+                <div id="src-usda" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+                    <div class="note info" style="margin:0;">מאגר משרד החקלאות האמריקאי, <bdi dir="ltr">USDA FoodData Central</bdi>. שמות המזונות באנגלית — אפשר לחפש בעברית או באנגלית.</div>
+                    <div class="usda-row">
+                        <div class="search-wrap" style="flex:1;">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                            <input type="search" id="usda-search" class="input" placeholder="למשל: אבוקדו, oatmeal" autocomplete="off" enterkeyhint="search" aria-label="חיפוש במאגר USDA">
+                        </div>
+                        <button type="button" class="btn primary" onclick="runUsdaSearch()">חיפוש</button>
+                    </div>
+                    <div class="tiny muted" id="usda-query-note"></div>
+                    <div id="usda-results" style="display:flex; flex-direction:column; gap:10px;"></div>
+                    <div id="usda-recent-wrap" class="hidden">
+                        <div class="kicker">שימשו לאחרונה</div>
+                        <div id="usda-recent" class="portion-chips"></div>
+                    </div>
                 </div>
 
                 <div id="src-label" class="panel label-form hidden">
@@ -204,6 +222,12 @@
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8v8M10 8v8M13 8v8M16 8v8"/></svg>
                         סריקת ברקוד — ממלא את הערכים בשבילך
                     </button>
+                    <button type="button" class="btn block scan-inline" id="lbl-photo-btn" onclick="startLabelPhoto()">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                        צילום טבלת הערכים — ממלא את המספרים
+                    </button>
+                    <input type="file" id="lbl-photo-input" accept="image/*" capture="environment" class="hidden" onchange="handleLabelPhoto(event)">
+                    <div id="lbl-ocr-note" class="note hidden" style="margin:0;"></div>
                     <div class="kicker">הזנת ערכים מתווית האריזה</div>
                     <div><label class="field-label" for="lbl-name">שם המוצר</label><input id="lbl-name" class="input" placeholder="לדוגמה: חטיף חלבון שוקולד"></div>
                     <div><label class="field-label" for="lbl-basis">הערכים בתווית הם</label>
@@ -314,6 +338,7 @@
 </div>
 
 <script src="config.js"></script>
+<script src="usda-glossary.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -14,6 +14,11 @@ window.STUDY_CONFIG = {
     // participant. Keeps participants from peeking by accident; not real security.
     RESEARCHER_PIN: '',
 
+    // Free key for USDA FoodData Central (sign up at https://api.data.gov/signup/).
+    // It only sets the search limit (1,000 requests per hour), so it is fine that it is public.
+    // Empty ('') uses the shared DEMO_KEY, which allows only a few searches per hour.
+    USDA_API_KEY: '',
+
     // How often (ms) to retry uploading meals that have not synced yet.
     SYNC_RETRY_MS: 60000
 };

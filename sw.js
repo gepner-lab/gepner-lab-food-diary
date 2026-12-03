@@ -3,13 +3,14 @@
 // intercepted — the app queues them itself and retries when back online.
 //
 // Bump CACHE_VERSION on every deploy so phones pick up the new files.
-const CACHE_VERSION = 'fd-v2.4.0';
+const CACHE_VERSION = 'fd-v2.7.0';
 const SHELL = [
   './',
   'index.html',
   'styles.css',
   'app.js',
   'config.js',
+  'usda-glossary.js',
   'foods.json',
   'manifest.webmanifest',
   'assets/wordmark-transparent.png',
